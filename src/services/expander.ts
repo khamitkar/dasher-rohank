@@ -1,0 +1,217 @@
+import { buildFallbackContinuations } from '../engine/presets';
+import type {
+  ExpandRequest,
+  ExpandResponse,
+  RawIntentSpec,
+  RawPhraseSpec,
+  ToneKey,
+} from '../engine/types';
+
+export interface ExpanderStatus {
+  readonly source: 'gemini' | 'fallback';
+  readonly model: string;
+  readonly latencyMs: number | null;
+  readonly emaLatencyMs: number;
+  readonly hasServerKey: boolean;
+  readonly inFlight: number;
+  readonly lastError: string | null;
+}
+
+type StatusListener = (status: ExpanderStatus) => void;
+
+const MAX_CACHE_ENTRIES = 120;
+
+export class ThoughtExpander {
+  private readonly rootCache = new Map<string, readonly RawIntentSpec[]>();
+  private readonly continueCache = new Map<string, readonly RawPhraseSpec[]>();
+  private readonly pendingRequests = new Map<string, Promise<ExpandResponse>>();
+  private readonly listeners = new Set<StatusListener>();
+  private clientApiKey = '';
+  private status: ExpanderStatus = {
+    source: 'fallback',
+    model: 'local-demo',
+    latencyMs: null,
+    emaLatencyMs: 660,
+    hasServerKey: false,
+    inFlight: 0,
+    lastError: null,
+  };
+
+  constructor() {
+    try {
+      const saved = window.localStorage.getItem('dasher_gemini_key');
+      if (saved) this.clientApiKey = saved;
+    } catch {
+      // Ignore storage access errors in private browsing
+    }
+  }
+
+  subscribe(listener: StatusListener): () => void {
+    this.listeners.add(listener);
+    listener(this.status);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(patch: Partial<ExpanderStatus>): void {
+    this.status = { ...this.status, ...patch };
+    for (const fn of this.listeners) {
+      fn(this.status);
+    }
+  }
+
+  getClientApiKey(): string {
+    return this.clientApiKey;
+  }
+
+  setClientApiKey(key: string): void {
+    this.clientApiKey = key.trim();
+    this.rootCache.clear();
+    this.continueCache.clear();
+    try {
+      if (this.clientApiKey) {
+        window.localStorage.setItem('dasher_gemini_key', this.clientApiKey);
+      } else {
+        window.localStorage.removeItem('dasher_gemini_key');
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  async probeServer(): Promise<void> {
+    try {
+      const res = await fetch('/api/expand', { method: 'GET' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { hasServerKey?: boolean; model?: string };
+      const hasServerKey = Boolean(data.hasServerKey);
+      this.emit({
+        hasServerKey,
+        ...(hasServerKey || this.clientApiKey
+          ? { source: 'gemini', model: data.model ?? 'gemini-3.1-flash-lite' }
+          : {}),
+      });
+    } catch {
+      // Ignore offline probe failures
+    }
+  }
+
+  private async postExpand(req: ExpandRequest): Promise<ExpandResponse> {
+    const key = `${req.mode}::${req.context}::${req.typed}::${req.intentTag ?? ''}`;
+    const existing = this.pendingRequests.get(key);
+    if (existing) return existing;
+
+    this.emit({ inFlight: this.status.inFlight + 1 });
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.clientApiKey) {
+      headers['x-gemini-key'] = this.clientApiKey;
+    }
+
+    const promise = fetch('/api/expand', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(req),
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as ExpandResponse;
+      })
+      .then((data) => {
+        const clampedSample = Math.min(data.latencyMs, Math.round(this.status.emaLatencyMs * 1.75));
+        const nextEma =
+          data.source === 'gemini' && req.mode === 'continue' && data.latencyMs > 50
+            ? Math.round(this.status.emaLatencyMs * 0.78 + clampedSample * 0.22)
+            : this.status.emaLatencyMs;
+        this.emit({
+          source: data.source,
+          model: data.model,
+          latencyMs: data.latencyMs,
+          emaLatencyMs: nextEma,
+          lastError: data.error ?? null,
+        });
+        return data;
+      })
+      .catch((err: unknown): ExpandResponse => {
+        const msg = err instanceof Error ? err.message : 'Offline';
+        this.emit({ source: 'fallback', lastError: msg });
+        if (req.mode === 'root') {
+          return {
+            mode: 'root',
+            intents: [],
+            source: 'fallback',
+            model: 'local-demo',
+            latencyMs: 1,
+            error: msg,
+          };
+        }
+        return {
+          mode: 'continue',
+          phrases: buildFallbackContinuations(req.typed, 'neutral'),
+          source: 'fallback',
+          model: 'local-demo',
+          latencyMs: 1,
+          error: msg,
+        };
+      })
+      .finally(() => {
+        this.pendingRequests.delete(key);
+        this.emit({ inFlight: Math.max(0, this.status.inFlight - 1) });
+      });
+
+    this.pendingRequests.set(key, promise);
+    return promise;
+  }
+
+  async expandRoot(context: string): Promise<readonly RawIntentSpec[] | null> {
+    const cacheKey = context.trim().toLowerCase();
+    const cached = this.rootCache.get(cacheKey);
+    if (cached) return cached;
+
+    const res = await this.postExpand({ mode: 'root', context, typed: '' });
+    if (res.mode === 'root' && res.intents.length > 0) {
+      if (res.source === 'gemini') {
+        if (this.rootCache.size >= MAX_CACHE_ENTRIES) {
+          const oldest = this.rootCache.keys().next().value;
+          if (oldest !== undefined) this.rootCache.delete(oldest);
+        }
+        this.rootCache.set(cacheKey, res.intents);
+      }
+      return res.intents;
+    }
+    return null;
+  }
+
+  async expandContinue(
+    context: string,
+    typed: string,
+    intentTag: string,
+    fallbackTone: ToneKey,
+  ): Promise<readonly RawPhraseSpec[]> {
+    const cacheKey = `${context.trim().toLowerCase()}||${typed.trim().toLowerCase()}`;
+    const cached = this.continueCache.get(cacheKey);
+    if (cached) return cached;
+
+    const res = await this.postExpand({
+      mode: 'continue',
+      context,
+      typed,
+      intentTag,
+    });
+
+    const hasLivePhrases = res.mode === 'continue' && res.phrases.length > 0;
+    const phrases = hasLivePhrases
+      ? res.phrases
+      : buildFallbackContinuations(typed, fallbackTone);
+
+    if (res.source === 'gemini' && hasLivePhrases) {
+      if (this.continueCache.size >= MAX_CACHE_ENTRIES) {
+        const oldest = this.continueCache.keys().next().value;
+        if (oldest !== undefined) this.continueCache.delete(oldest);
+      }
+      this.continueCache.set(cacheKey, phrases);
+    }
+    return phrases;
+  }
+}

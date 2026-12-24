@@ -1,0 +1,654 @@
+import { buildSpellChildren } from './layout';
+import type {
+  AncestorFrame,
+  EngineState,
+  NodePayload,
+  PointerInput,
+  PrefetchCandidate,
+  StepResult,
+  ThoughtNode,
+  ToneKey,
+} from './types';
+
+// Generation-paced speed physics:
+// - Typical #1 phrase occupies ~34% height -> ln(1 / 0.34) ≈ 1.08 nats per generation step.
+// - Live Gemini 3.1 Flash-Lite continuations measure ~530–750 ms today (656 ms mean, Dec 2026).
+// - Next-3-month (Q1 2027) model & serving latency gains (~35% faster -> ~450–480 ms) set the hard ceiling.
+export const NATS_PER_LEVEL = 1.08;
+export const DEFAULT_GEN_LATENCY_MS = 660;
+export const THREE_MONTH_IMPROVEMENT_FACTOR = 0.65;
+export const MIN_EFFECTIVE_LATENCY_MS = 450;
+export const HARD_MAX_ZOOM_RATE = 2.25; // nats/sec absolute cap (~480ms/level: live generation + 3-month headroom)
+export const MIN_ZOOM_RATE_CAP = 0.48;
+export const MAX_ZOOM_RATE = 1.39; // default 1.0x cruise rate matched to ~660ms live generation pace
+
+export const REVERSE_MULTIPLIER = 1.35;
+export const STEER_GAIN = 1.75;
+export const VERTICAL_PAN_RATE = 0.52;
+export const DEADZONE_X = 0.024;
+export const MAX_DT = 0.05;
+
+// Thresholds for re-rooting, early prefetch, and the Frontier Brake
+const REROOT_TOP_MARGIN = -0.35;
+const REROOT_BOTTOM_MARGIN = 1.35;
+const UNROOT_TOP_MARGIN = 0.03;
+const UNROOT_BOTTOM_MARGIN = 0.97;
+const SPELL_AUTO_EXPAND_HEIGHT = 0.04;
+const PREFETCH_HEIGHT_THRESHOLD = 0.045; // prefetch 2 levels ahead (~2.4s runway before commit)
+const LEAF_BRAKE_START_H = 0.48; // smoothly ease forward zoom when approaching an unexpanded AI leaf
+const LEAF_BRAKE_MAX_H = 0.68; // hard horizon cap so newly arrived children ALWAYS appear visible & uncommitted
+
+const NO_LEADING_SPACE_RE = /^[,.;:!?'"’)\]-]/;
+
+/**
+ * Computes the maximum zoom rate (nats/sec) capped by observed answer generation latency
+ * plus expected ~35% model latency improvements over the next 3 months.
+ */
+export function computeLatencyCappedMaxRate(
+  observedLatencyMs: number,
+  speedMultiplier = 1.0,
+): number {
+  const safeLatency = Number.isFinite(observedLatencyMs)
+    ? Math.max(400, Math.min(4000, observedLatencyMs))
+    : DEFAULT_GEN_LATENCY_MS;
+
+  // Base 1.0x cruise rate sits at 85% of observed generation pace so prefetches stay ahead of the crosshair
+  const currentGenRate = NATS_PER_LEVEL / (safeLatency / 1000);
+  const sustainableBase = currentGenRate * 0.85;
+
+  // Ceiling = observed generation speed + ~35% expected next-3-month latency improvement
+  const futureHeadroomSec =
+    Math.max(MIN_EFFECTIVE_LATENCY_MS, safeLatency * THREE_MONTH_IMPROVEMENT_FACTOR) / 1000;
+  const ceiling = Math.min(HARD_MAX_ZOOM_RATE, NATS_PER_LEVEL / futureHeadroomSec);
+
+  const clampedMult = Math.max(0.5, Math.min(1.5, speedMultiplier));
+  const requested = sustainableBase * clampedMult;
+  return Math.max(MIN_ZOOM_RATE_CAP, Math.min(ceiling, requested));
+}
+
+/**
+ * Pure fold over committed nodes to build exact output text — single source of truth.
+ */
+export function composeTextFromNodes(nodes: readonly ThoughtNode[]): string {
+  let out = '';
+  let insideSpellRun = false;
+
+  for (const node of nodes) {
+    const p: NodePayload = node.payload;
+    switch (p.kind) {
+      case 'root':
+      case 'intent':
+        insideSpellRun = false;
+        break;
+      case 'spell_gate':
+        if (out.length > 0 && !out.endsWith(' ')) {
+          out += ' ';
+        }
+        insideSpellRun = true;
+        break;
+      case 'spell_exit':
+        insideSpellRun = false;
+        break;
+      case 'char':
+        out += p.ch;
+        insideSpellRun = true;
+        break;
+      case 'phrase': {
+        const piece = p.text.trim();
+        if (piece.length === 0) break;
+        if (out.length === 0) {
+          out = piece;
+        } else if (out.endsWith(' ') || NO_LEADING_SPACE_RE.test(piece)) {
+          out += piece;
+        } else {
+          out += ` ${piece}`;
+        }
+        insideSpellRun = false;
+        break;
+      }
+      default: {
+        const _exhaustive: never = p;
+        return _exhaustive;
+      }
+    }
+  }
+
+  return insideSpellRun ? out : out.trimEnd();
+}
+
+export function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+export function boxLeftEdge(height: number): number {
+  if (height <= 0) return 1;
+  // Sub-linear concave curve gives phrase boxes 2-3x more reading width on phones
+  // while staying strictly monotonic so nested children always sit cleanly to the right.
+  const span = Math.pow(height, 0.55) * 1.12;
+  return 1 - Math.min(1.85, span);
+}
+
+export function createEngine(initialRoot: ThoughtNode): EngineState {
+  return {
+    root: initialRoot,
+    rootY0: 0,
+    rootY1: 1,
+    ancestors: [],
+    activePathIds: [initialRoot.id],
+    committedText: '',
+    inSpellMode: false,
+    stats: {
+      startedAtMs: null,
+      activeMs: 0,
+      committedWords: 0,
+    },
+  };
+}
+
+function findDeepestAlongY(
+  root: ThoughtNode,
+  rootY0: number,
+  rootY1: number,
+  targetY: number,
+): { node: ThoughtNode; y0: number; y1: number } {
+  let curr = root;
+  let y0 = rootY0;
+  let y1 = rootY1;
+
+  while (curr.children && curr.children.length > 0) {
+    const span = y1 - y0;
+    let matched: ThoughtNode | null = null;
+    let my0 = y0;
+    let my1 = y1;
+
+    for (const child of curr.children) {
+      const cy0 = y0 + child.lo * span;
+      const cy1 = y0 + child.hi * span;
+      if (cy0 <= targetY && targetY <= cy1) {
+        matched = child;
+        my0 = cy0;
+        my1 = cy1;
+        break;
+      }
+    }
+    if (!matched) break;
+    curr = matched;
+    y0 = my0;
+    y1 = my1;
+  }
+
+  return { node: curr, y0, y1 };
+}
+
+function findCommittedDescendants(
+  root: ThoughtNode,
+  rootY0: number,
+  rootY1: number,
+  commitX: number,
+): ThoughtNode[] {
+  const chain: ThoughtNode[] = [root];
+  let curr = root;
+  let y0 = rootY0;
+  let y1 = rootY1;
+  const cy = 0.5;
+
+  while (curr.children && curr.children.length > 0) {
+    const span = y1 - y0;
+    let matched: ThoughtNode | null = null;
+    let my0 = y0;
+    let my1 = y1;
+
+    for (const child of curr.children) {
+      const cy0 = y0 + child.lo * span;
+      const cy1 = y0 + child.hi * span;
+      if (cy0 <= cy && cy <= cy1) {
+        const left = boxLeftEdge(cy1 - cy0);
+        if (left <= commitX) {
+          matched = child;
+          my0 = cy0;
+          my1 = cy1;
+        }
+        break;
+      }
+    }
+
+    if (!matched) break;
+    chain.push(matched);
+    curr = matched;
+    y0 = my0;
+    y1 = my1;
+  }
+
+  return chain;
+}
+
+function collectCommittedNodes(state: EngineState, commitX: number): ThoughtNode[] {
+  const ancestorNodes = state.ancestors.map((a) => a.node);
+  const activeChain = findCommittedDescendants(
+    state.root,
+    state.rootY0,
+    state.rootY1,
+    commitX,
+  );
+  return [...ancestorNodes, ...activeChain];
+}
+
+function isSpellNode(payload: NodePayload): boolean {
+  return payload.kind === 'spell_gate' || payload.kind === 'char';
+}
+
+function isAsyncSemanticLeaf(node: ThoughtNode): boolean {
+  return (
+    node.children === null &&
+    (node.payload.kind === 'phrase' || node.payload.kind === 'spell_exit')
+  );
+}
+
+/**
+ * Re-roots downward ONLY onto already-expanded children that completely cover the viewport
+ * (never onto an unexpanded leaf), and un-roots upward cleanly when rewinding.
+ */
+function maintainRootBounds(state: EngineState, commitX: number): void {
+  // Re-root downward
+  let guard = 0;
+  while (guard < 8 && state.root.children && state.root.children.length > 0) {
+    guard += 1;
+    const span = state.rootY1 - state.rootY0;
+    let chosenIdx = -1;
+    let cy0 = 0;
+    let cy1 = 0;
+
+    for (let i = 0; i < state.root.children.length; i += 1) {
+      const child = state.root.children[i];
+      if (!child || child.children === null || child.children.length === 0) continue;
+      const top = state.rootY0 + child.lo * span;
+      const bot = state.rootY0 + child.hi * span;
+      if (
+        top <= REROOT_TOP_MARGIN &&
+        bot >= REROOT_BOTTOM_MARGIN &&
+        boxLeftEdge(bot - top) <= commitX * 0.4
+      ) {
+        chosenIdx = i;
+        cy0 = top;
+        cy1 = bot;
+        break;
+      }
+    }
+
+    if (chosenIdx === -1) break;
+    const chosen = state.root.children[chosenIdx];
+    if (!chosen) break;
+
+    state.ancestors.push({ node: state.root, childIndex: chosenIdx });
+    state.root = chosen;
+    state.rootY0 = cy0;
+    state.rootY1 = cy1;
+  }
+
+  // Un-root upward when rewinding left
+  guard = 0;
+  while (
+    guard < 8 &&
+    state.ancestors.length > 0 &&
+    state.rootY0 > UNROOT_TOP_MARGIN &&
+    state.rootY1 < UNROOT_BOTTOM_MARGIN
+  ) {
+    guard += 1;
+    const frame: AncestorFrame | undefined = state.ancestors.pop();
+    if (!frame) break;
+    const child = frame.node.children?.[frame.childIndex];
+    if (!child) break;
+    const width = child.hi - child.lo;
+    if (width <= 1e-9) break;
+
+    const parentH = (state.rootY1 - state.rootY0) / width;
+    const parentY0 = state.rootY0 - child.lo * parentH;
+    state.root = frame.node;
+    state.rootY0 = parentY0;
+    state.rootY1 = parentY0 + parentH;
+  }
+}
+
+function lastCharacterOf(text: string): string {
+  if (text.length === 0) return ' ';
+  return text[text.length - 1] ?? ' ';
+}
+
+interface ScoredPrefetch {
+  readonly node: ThoughtNode;
+  readonly candidate: PrefetchCandidate;
+  readonly distFromCenter: number;
+}
+
+const PREFETCH_MAX_CENTER_DIST = 0.30;
+const MAX_CONCURRENT_PREFETCH = 2;
+
+interface ExpansionScan {
+  readonly scored: ScoredPrefetch[];
+  pendingCount: number;
+}
+
+/**
+ * Walks visible nodes to:
+ * 1) auto-expand local Spell A-Z character boxes synchronously (0ms)
+ * 2) discover semantic phrase / spell_exit leaves approaching the center corridor for async Gemini prefetch
+ */
+function discoverExpansions(
+  node: ThoughtNode,
+  y0: number,
+  y1: number,
+  prefixNodes: ThoughtNode[],
+  activeTone: ToneKey,
+  activeIntent: string,
+  nowMs: number,
+  scan: ExpansionScan,
+  depth: number,
+): void {
+  if (depth > 8 || y1 < -0.25 || y0 > 1.25) return;
+  const h = y1 - y0;
+  if (h < 0.012) return;
+
+  const p = node.payload;
+  const nextTone: ToneKey =
+    p.kind === 'intent' || p.kind === 'phrase' ? p.tone : activeTone;
+  const nextIntent = p.kind === 'intent' ? p.tag : activeIntent;
+
+  // Auto-expand Spell A-Z escape room locally with 0ms latency
+  if (node.children === null && h >= SPELL_AUTO_EXPAND_HEIGHT) {
+    if (p.kind === 'spell_gate') {
+      const textSoFar = composeTextFromNodes(prefixNodes);
+      node.children = buildSpellChildren(lastCharacterOf(textSoFar), false, nowMs);
+      node.expandState = 'ready';
+    } else if (p.kind === 'char') {
+      node.children = buildSpellChildren(p.ch, true, nowMs);
+      node.expandState = 'ready';
+    }
+  }
+
+  if (node.children === null && node.expandState === 'pending') {
+    scan.pendingCount += 1;
+  }
+
+  // Flag semantic leaves approaching the center corridor for prioritized async Gemini prefetch
+  const midY = (y0 + y1) * 0.5;
+  const distFromCenter = Math.abs(midY - 0.5);
+  if (
+    node.children === null &&
+    node.expandState === 'idle' &&
+    h >= PREFETCH_HEIGHT_THRESHOLD &&
+    (distFromCenter <= PREFETCH_MAX_CENTER_DIST || (y0 <= 0.5 && y1 >= 0.5)) &&
+    (p.kind === 'phrase' || p.kind === 'spell_exit')
+  ) {
+    const fullText = composeTextFromNodes([...prefixNodes, node]);
+    scan.scored.push({
+      node,
+      distFromCenter: y0 <= 0.5 && y1 >= 0.5 ? 0 : distFromCenter,
+      candidate: {
+        nodeId: node.id,
+        fullText,
+        intentTag: nextIntent,
+        tone: nextTone,
+        mode: 'continue',
+      },
+    });
+  }
+
+  if (!node.children) return;
+
+  const nextPrefix = [...prefixNodes, node];
+  for (const child of node.children) {
+    const cy0 = y0 + child.lo * h;
+    const cy1 = y0 + child.hi * h;
+    discoverExpansions(
+      child,
+      cy0,
+      cy1,
+      nextPrefix,
+      nextTone,
+      nextIntent,
+      nowMs,
+      scan,
+      depth + 1,
+    );
+  }
+}
+
+export function stepFlight(state: EngineState, input: PointerInput): StepResult {
+  const dt = Math.max(0, Math.min(MAX_DT, input.dt));
+  const cy = 0.5;
+  let waitingOnHorizon = false;
+
+  const effectiveMaxRate = Math.min(
+    HARD_MAX_ZOOM_RATE,
+    Math.max(
+      MIN_ZOOM_RATE_CAP,
+      input.maxZoomRate ?? MAX_ZOOM_RATE * input.speedMultiplier,
+    ),
+  );
+
+  if (input.active && dt > 0) {
+    const dx = input.px - input.commitX;
+    const dy = input.py - cy;
+
+    let rate = 0;
+    if (dx > DEADZONE_X) {
+      const norm = Math.min(1, (dx - DEADZONE_X) / Math.max(0.1, 1 - input.commitX - DEADZONE_X));
+      const shaped = Math.pow(norm, 1.25);
+      rate = effectiveMaxRate * shaped;
+    } else if (dx < -DEADZONE_X) {
+      const norm = Math.min(1, (-dx - DEADZONE_X) / Math.max(0.1, input.commitX - DEADZONE_X));
+      const shaped = Math.pow(norm, 1.15);
+      rate = -effectiveMaxRate * REVERSE_MULTIPLIER * shaped;
+    }
+
+    // Frontier Brake: never allow zooming past an unexpanded AI leaf into a blank wall.
+    // Smoothly eases forward rate to 0 at LEAF_BRAKE_MAX_H so when Gemini returns children,
+    // all new phrases appear clearly to the right of the commit line (zero phantom commits).
+    if (rate > 0) {
+      const centerLeaf = findDeepestAlongY(state.root, state.rootY0, state.rootY1, cy);
+      const steerLeaf = findDeepestAlongY(state.root, state.rootY0, state.rootY1, input.py);
+      let brakeH = 0;
+      if (isAsyncSemanticLeaf(centerLeaf.node)) {
+        brakeH = Math.max(brakeH, centerLeaf.y1 - centerLeaf.y0);
+      }
+      if (isAsyncSemanticLeaf(steerLeaf.node)) {
+        brakeH = Math.max(brakeH, steerLeaf.y1 - steerLeaf.y0);
+      }
+      if (brakeH >= LEAF_BRAKE_START_H) {
+        waitingOnHorizon = true;
+        const remaining = Math.max(
+          0,
+          (LEAF_BRAKE_MAX_H - brakeH) / (LEAF_BRAKE_MAX_H - LEAF_BRAKE_START_H),
+        );
+        rate *= remaining * remaining;
+      }
+    }
+
+    // Clamp zoom-out at the very start of the tree so the root never collapses into a dot
+    if (rate < 0 && state.ancestors.length === 0 && state.rootY1 - state.rootY0 <= 1.001) {
+      rate = 0;
+      state.rootY0 = 0;
+      state.rootY1 = 1;
+    }
+
+    const vPan = Math.abs(dy) > 0.015 ? dy * VERTICAL_PAN_RATE * Math.min(1.3, input.speedMultiplier) : 0;
+
+    if (Math.abs(rate) > 1e-6) {
+      const mult = Math.exp(rate * dt);
+      const baseAnchor = rate > 0 ? cy + STEER_GAIN * dy : cy;
+      const effectiveAnchor = baseAnchor + vPan / rate;
+      state.rootY0 = effectiveAnchor + mult * (state.rootY0 - effectiveAnchor);
+      state.rootY1 = effectiveAnchor + mult * (state.rootY1 - effectiveAnchor);
+    } else if (vPan !== 0 && (state.ancestors.length > 0 || state.rootY1 - state.rootY0 > 1.001)) {
+      const shift = -vPan * dt;
+      state.rootY0 += shift;
+      state.rootY1 += shift;
+    }
+
+    // Soft guard: prevent panning completely off the top or bottom of the root when at depth 0
+    if (state.ancestors.length === 0) {
+      if (state.rootY0 > 0.45) {
+        const diff = state.rootY0 - 0.45;
+        state.rootY0 -= diff;
+        state.rootY1 -= diff;
+      }
+      if (state.rootY1 < 0.55) {
+        const diff = 0.55 - state.rootY1;
+        state.rootY0 += diff;
+        state.rootY1 += diff;
+      }
+    }
+
+    maintainRootBounds(state, input.commitX);
+
+    if (state.stats.startedAtMs === null && rate > 0.05) {
+      state.stats = { ...state.stats, startedAtMs: input.nowMs };
+    }
+    if (Math.abs(rate) > 0.02) {
+      state.stats = { ...state.stats, activeMs: state.stats.activeMs + dt * 1000 };
+    }
+  }
+
+  const committedNodes = collectCommittedNodes(state, input.commitX);
+  const newText = composeTextFromNodes(committedNodes);
+  const committedChanged = newText !== state.committedText;
+  state.committedText = newText;
+  state.activePathIds = committedNodes.map((n) => n.id);
+  const deepest = committedNodes[committedNodes.length - 1];
+  state.inSpellMode = deepest ? isSpellNode(deepest.payload) : false;
+
+  const words = countWords(newText);
+  if (words !== state.stats.committedWords) {
+    state.stats = { ...state.stats, committedWords: words };
+  }
+
+  const scan: ExpansionScan = { scored: [], pendingCount: 0 };
+  const ancestorNodes = state.ancestors.map((a) => a.node);
+  let baseTone: ToneKey = 'neutral';
+  let baseIntent = '';
+  for (const a of ancestorNodes) {
+    if (a.payload.kind === 'intent') {
+      baseTone = a.payload.tone;
+      baseIntent = a.payload.tag;
+    } else if (a.payload.kind === 'phrase') {
+      baseTone = a.payload.tone;
+    }
+  }
+
+  discoverExpansions(
+    state.root,
+    state.rootY0,
+    state.rootY1,
+    ancestorNodes,
+    baseTone,
+    baseIntent,
+    input.nowMs,
+    scan,
+    0,
+  );
+
+  scan.scored.sort((a, b) => a.distFromCenter - b.distFromCenter);
+  const prefetchCandidates: PrefetchCandidate[] = [];
+  let slotsRemaining = Math.max(0, MAX_CONCURRENT_PREFETCH - scan.pendingCount);
+  for (const entry of scan.scored) {
+    if (slotsRemaining <= 0 && entry.distFromCenter > 0) break;
+    entry.node.expandState = 'pending';
+    prefetchCandidates.push(entry.candidate);
+    if (slotsRemaining > 0) slotsRemaining -= 1;
+  }
+
+  return { committedChanged, waitingOnHorizon, prefetchCandidates };
+}
+
+function findNodeById(node: ThoughtNode, id: string): ThoughtNode | null {
+  if (node.id === id) return node;
+  if (!node.children) return null;
+  for (const child of node.children) {
+    const found = findNodeById(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Spatial Stability Iron Law: attaches children ONLY to an unexpanded leaf node.
+ * Searches current root AND ancestors so a node is never orphaned during rewind/re-root.
+ */
+export function attachChildren(
+  state: EngineState,
+  nodeId: string,
+  children: ThoughtNode[],
+): boolean {
+  let target = findNodeById(state.root, nodeId);
+  if (!target && state.ancestors.length > 0) {
+    const topAncestor = state.ancestors[0]?.node;
+    if (topAncestor) {
+      target = findNodeById(topAncestor, nodeId);
+    }
+  }
+  if (!target) return false;
+  if (target.children !== null) return false;
+  target.children = children;
+  target.expandState = 'ready';
+  return true;
+}
+
+/**
+ * Resets a failed/stalled pending node back to idle so it can be retried cleanly.
+ */
+export function resetPendingNode(state: EngineState, nodeId: string): void {
+  let target = findNodeById(state.root, nodeId);
+  if (!target && state.ancestors.length > 0) {
+    const topAncestor = state.ancestors[0]?.node;
+    if (topAncestor) {
+      target = findNodeById(topAncestor, nodeId);
+    }
+  }
+  if (target && target.children === null && target.expandState === 'pending') {
+    target.expandState = 'idle';
+  }
+}
+
+/**
+ * One-tap rewind: smoothly steps back to the parent of the deepest committed node.
+ */
+export function undoLastCommit(state: EngineState, commitX: number): boolean {
+  const activeChain = findCommittedDescendants(
+    state.root,
+    state.rootY0,
+    state.rootY1,
+    commitX,
+  );
+
+  if (activeChain.length > 1) {
+    state.rootY0 = 0.5 + (state.rootY0 - 0.5) * 0.42;
+    state.rootY1 = 0.5 + (state.rootY1 - 0.5) * 0.42;
+    if (state.ancestors.length === 0 && state.rootY1 - state.rootY0 < 1) {
+      state.rootY0 = 0;
+      state.rootY1 = 1;
+    }
+    maintainRootBounds(state, commitX);
+    const updated = collectCommittedNodes(state, commitX);
+    state.committedText = composeTextFromNodes(updated);
+    state.activePathIds = updated.map((n) => n.id);
+    state.stats = { ...state.stats, committedWords: countWords(state.committedText) };
+    return true;
+  }
+
+  if (state.ancestors.length > 0) {
+    const frame = state.ancestors.pop();
+    if (!frame) return false;
+    state.root = frame.node;
+    state.rootY0 = 0;
+    state.rootY1 = 1;
+    const updated = collectCommittedNodes(state, commitX);
+    state.committedText = composeTextFromNodes(updated);
+    state.activePathIds = updated.map((n) => n.id);
+    state.stats = { ...state.stats, committedWords: countWords(state.committedText) };
+    return true;
+  }
+
+  return false;
+}
