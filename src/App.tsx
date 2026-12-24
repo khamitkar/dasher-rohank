@@ -20,7 +20,7 @@ import {
 import { buildPhraseNodes, buildRootFromIntents } from './engine/layout';
 import { CONTEXT_PRESETS } from './engine/presets';
 import { renderFlightCanvas } from './engine/renderer';
-import type { EngineState, PrefetchCandidate } from './engine/types';
+import type { EngineState, PrefetchCandidate, RawIntentSpec } from './engine/types';
 import { ThoughtExpander, type ExpanderStatus } from './services/expander';
 
 type ActivePopover = 'none' | 'context' | 'settings';
@@ -49,6 +49,8 @@ export default function App() {
   const engineRef = useRef<EngineState>(
     createEngine(buildRootFromIntents(DEFAULT_PRESET.intents, 0)),
   );
+  const activeRootIntentsRef = useRef<readonly RawIntentSpec[]>(DEFAULT_PRESET.intents);
+  const isRebuildingRootRef = useRef<boolean>(false);
   const contextRef = useRef<string>(DEFAULT_PRESET.context);
   const rootRequestSeqRef = useRef<number>(0);
 
@@ -64,6 +66,7 @@ export default function App() {
   const [speedMultiplier, setSpeedMultiplier] = useState<number>(1.0);
   const [thumbOffsetEnabled, setThumbOffsetEnabled] = useState<boolean>(true);
   const [isRebuildingRoot, setIsRebuildingRoot] = useState<boolean>(false);
+  const [rootError, setRootError] = useState<string | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState<string>(() =>
     expander.getClientApiKey(),
   );
@@ -170,36 +173,68 @@ export default function App() {
       setWordCount(0);
       setWpm(0);
       setInSpellMode(false);
+      setRootError(null);
       pointerRef.current.active = false;
       pointerRef.current.cruise = false;
 
       const matched = CONTEXT_PRESETS.find((p) => p.id === newPresetId);
-      const fallbackIntents = matched?.intents ?? CONTEXT_PRESETS[3]?.intents ?? [];
-      engineRef.current = createEngine(buildRootFromIntents(fallbackIntents, performance.now()));
 
       if (!useLiveFetch) {
+        const intents = matched ? matched.intents : activeRootIntentsRef.current;
+        activeRootIntentsRef.current = intents;
+        engineRef.current = createEngine(buildRootFromIntents(intents, performance.now()));
+        isRebuildingRootRef.current = false;
         setIsRebuildingRoot(false);
         return;
       }
 
+      const cached = expander.getCachedRoot(newContext);
+      if (cached && cached.length > 0) {
+        activeRootIntentsRef.current = cached;
+        engineRef.current = createEngine(buildRootFromIntents(cached, performance.now()));
+        isRebuildingRootRef.current = false;
+        setIsRebuildingRoot(false);
+        return;
+      }
+
+      // Install a clean empty root while Gemini builds the custom intent lanes
+      // so stale options never flash or accidentally swallow the incoming tree.
+      engineRef.current = createEngine({
+        id: 'loading_root',
+        payload: { kind: 'root' },
+        lo: 0,
+        hi: 1,
+        bornAt: performance.now(),
+        children: [],
+        expandState: 'pending',
+      });
+      isRebuildingRootRef.current = true;
       setIsRebuildingRoot(true);
+
       void expander
         .expandRoot(newContext)
         .then((intents) => {
-          // Only swap root if this request is still latest and user hasn't started flying yet
-          if (
-            rootRequestSeqRef.current === reqSeq &&
-            intents &&
-            intents.length > 0 &&
-            contextRef.current === newContext &&
-            engineRef.current.committedText.length === 0 &&
-            engineRef.current.ancestors.length === 0
-          ) {
+          if (rootRequestSeqRef.current !== reqSeq) return;
+          if (intents && intents.length > 0) {
+            activeRootIntentsRef.current = intents;
             engineRef.current = createEngine(buildRootFromIntents(intents, performance.now()));
+          } else {
+            const fallbackIntents = matched?.intents ?? CONTEXT_PRESETS[3]?.intents ?? [];
+            activeRootIntentsRef.current = fallbackIntents;
+            engineRef.current = createEngine(buildRootFromIntents(fallbackIntents, performance.now()));
+            setRootError('Could not load custom thoughts — using open canvas.');
           }
+        })
+        .catch(() => {
+          if (rootRequestSeqRef.current !== reqSeq) return;
+          const fallbackIntents = matched?.intents ?? CONTEXT_PRESETS[3]?.intents ?? [];
+          activeRootIntentsRef.current = fallbackIntents;
+          engineRef.current = createEngine(buildRootFromIntents(fallbackIntents, performance.now()));
+          setRootError('Could not load custom thoughts — using open canvas.');
         })
         .finally(() => {
           if (rootRequestSeqRef.current === reqSeq) {
+            isRebuildingRootRef.current = false;
             setIsRebuildingRoot(false);
           }
         });
@@ -300,7 +335,7 @@ export default function App() {
           isTouch: ptr.isTouch,
           isCompact: w < 640,
           nowMs: now,
-          showHint: engine.committedText.length === 0,
+          showHint: engine.committedText.length === 0 && !isRebuildingRootRef.current,
         });
       }
 
@@ -332,6 +367,7 @@ export default function App() {
 
       if (e.code === 'Space') {
         e.preventDefault();
+        if (isRebuildingRootRef.current) return;
         const next = !pointerRef.current.active;
         pointerRef.current.active = next;
         pointerRef.current.cruise = next;
@@ -369,6 +405,7 @@ export default function App() {
       setPopover('none');
       return;
     }
+    if (isRebuildingRootRef.current) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const isTouch = e.pointerType === 'touch';
     const ptr = pointerRef.current;
@@ -456,14 +493,14 @@ export default function App() {
     );
     const nextId = matched ? matched.id : 'custom';
     setPopover('none');
-    resetWithIntents(trimmed, nextId, true);
+    resetWithIntents(trimmed, nextId, !matched);
   };
 
   const handleSaveApiKey = (e: React.FormEvent) => {
     e.preventDefault();
     expander.setClientApiKey(apiKeyDraft);
     setPopover('none');
-    resetWithIntents(contextText, presetId, true);
+    resetWithIntents(contextText, presetId, presetId === 'custom');
   };
 
   const isGeminiReady = status.source === 'gemini' || status.hasServerKey || Boolean(apiKeyDraft.trim());
@@ -603,6 +640,27 @@ export default function App() {
         {isRebuildingRoot ? (
           <div className="hud-loading">Mapping thoughts…</div>
         ) : null}
+
+        {rootError && !isRebuildingRoot ? (
+          <div className="hud-error" role="status">
+            <span>{rootError}</span>
+            <button
+              type="button"
+              className="hud-error-btn"
+              onClick={() => resetWithIntents(contextText, presetId, true)}
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              className="hud-error-btn"
+              onClick={() => setRootError(null)}
+              aria-label="Dismiss error"
+            >
+              ×
+            </button>
+          </div>
+        ) : null}
       </main>
 
       {popover !== 'none' ? (
@@ -635,7 +693,7 @@ export default function App() {
                 className={`preset-pill ${presetId === preset.id ? 'is-selected' : ''}`}
                 onClick={() => {
                   setPopover('none');
-                  resetWithIntents(preset.context, preset.id, isGeminiReady);
+                  resetWithIntents(preset.context, preset.id, false);
                 }}
               >
                 {preset.label}
@@ -653,6 +711,12 @@ export default function App() {
               rows={2}
               value={draftContext}
               onChange={(e) => setDraftContext(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
               placeholder="e.g. Hey, can you review the deck before 5?"
             />
             <div className="row-actions">
@@ -667,7 +731,6 @@ export default function App() {
                 id="apply-context-btn"
                 type="submit"
                 className="primary-btn"
-                disabled={isRebuildingRoot}
               >
                 Launch thoughts
               </button>
@@ -732,6 +795,15 @@ export default function App() {
           </div>
 
           <div className="setting-group">
+            <span className="field-label">How to fly</span>
+            <ul className="controls-list">
+              <li>Phone: hold anywhere to fly, lift finger to brake.</li>
+              <li>Desktop: click to toggle cruise, or hold &amp; drag (Space pauses).</li>
+              <li>Steer left of the line to rewind. Steer bottom for A–Z spelling.</li>
+            </ul>
+          </div>
+
+          <div className="setting-group">
             <form onSubmit={handleSaveApiKey}>
               <label htmlFor="gemini-key-input" className="field-label">
                 Google AI Studio key {status.hasServerKey ? '(server connected)' : '(optional override)'}
@@ -744,7 +816,7 @@ export default function App() {
                 onChange={(e) => setApiKeyDraft(e.target.value)}
                 placeholder={
                   status.hasServerKey
-                    ? 'Server key active — leave blank'
+                    ? 'Optional: paste your own AIza… key'
                     : 'AIza… from aistudio.google.com/apikey'
                 }
                 autoComplete="off"
@@ -766,15 +838,6 @@ export default function App() {
                 </button>
               </div>
             </form>
-          </div>
-
-          <div className="setting-group">
-            <span className="field-label">How to fly</span>
-            <ul className="controls-list">
-              <li>Phone: hold anywhere to fly, lift finger to brake.</li>
-              <li>Desktop: click to toggle cruise, or hold &amp; drag (Space pauses).</li>
-              <li>Steer left of the line to rewind. Steer bottom for A–Z spelling.</li>
-            </ul>
           </div>
         </div>
       ) : null}

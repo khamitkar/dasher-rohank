@@ -10,7 +10,7 @@ function localExpandApiPlugin(): Plugin {
       server.middlewares.use('/api/expand', (req, res, next) => {
         if (req.method === 'GET') {
           const hasServerKey = Boolean(process.env.GEMINI_API_KEY?.trim());
-          const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+          const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ ok: true, hasServerKey, model }));
           return;
@@ -31,7 +31,7 @@ function localExpandApiPlugin(): Plugin {
           }
           const headerKey = req.headers['x-gemini-key'];
           const clientKey = typeof headerKey === 'string' ? headerKey : undefined;
-          const apiKey = process.env.GEMINI_API_KEY?.trim() || clientKey;
+          const apiKey = clientKey?.trim() || process.env.GEMINI_API_KEY?.trim();
 
           void handleExpandRequest(parsed, apiKey).then((result) => {
             res.setHeader('Content-Type', 'application/json');

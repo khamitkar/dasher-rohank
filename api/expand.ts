@@ -181,9 +181,8 @@ function buildPrompt(req: ExpandRequest): string {
       scenario,
       'Output ONLY plain pipe-separated lines (no markdown, no explanation, no blank lines):',
       'I|<1-2 word intent>|<agree|pivot|ask|decline|playful>|<weight 0.08-0.40>',
-      'P|<weight 0.20-0.50>|<short opening chunk 2-6 words>',
-      'N|<weight 0.20-0.55>|<natural follow-up chunk 2-7 words>',
-      'Rules: Exactly 5 contrasting intents (most likely first). Each intent has 3 P lines, and each P line has 2 N lines immediately beneath it. End P lines with natural punctuation (like — or , or ? or .) so P + N reads as one seamless sentence.',
+      'P|<weight 0.20-0.50>|<short opening reply 2-6 words>',
+      'Rules: Exactly 5 contrasting intents (most likely first), tailored directly to the message. Under each I line, output exactly 3 P lines with natural capitalization and punctuation.',
     ].join('\n');
   }
 
@@ -335,8 +334,8 @@ export async function handleExpandRequest(
       : [...MODEL_CHAIN];
 
   const prompt = buildPrompt(req);
-  const maxOutputTokens = req.mode === 'root' ? 680 : 180;
-  const timeoutMs = req.mode === 'root' ? 6500 : 2400;
+  const maxOutputTokens = req.mode === 'root' ? 300 : 180;
+  const timeoutMs = req.mode === 'root' ? 3800 : 2400;
   let lastError = 'Gemini unavailable';
 
   for (const model of models) {
@@ -425,7 +424,7 @@ export default async function handler(
 
   const headerKey = req.headers['x-gemini-key'];
   const clientKey = typeof headerKey === 'string' ? headerKey : undefined;
-  const apiKey = process.env.GEMINI_API_KEY?.trim() || clientKey;
+  const apiKey = clientKey?.trim() || process.env.GEMINI_API_KEY?.trim();
 
   const body = await readJsonBody(req);
   const result = await handleExpandRequest(body, apiKey);

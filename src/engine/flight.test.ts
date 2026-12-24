@@ -443,4 +443,49 @@ describe('flight engine invariants', () => {
     });
     expect(nextStep.prefetchCandidates.some((c) => c.nodeId === candidateId)).toBe(true);
   });
+
+  it('warms prefetch candidates on frame 1 for a lean 2-level root (I + P, no N)', () => {
+    const leanRoot = buildRootFromIntents(
+      [
+        {
+          tag: 'Hard pass',
+          tone: 'decline',
+          weight: 0.4,
+          phrases: [
+            { text: 'Absolutely not, clowns are creepy.', weight: 0.5 },
+            { text: 'Hard pass on that.', weight: 0.3 },
+            { text: 'No way, nightmare fuel.', weight: 0.2 },
+          ],
+        },
+        {
+          tag: 'Ask why',
+          tone: 'ask',
+          weight: 0.25,
+          phrases: [
+            { text: 'Why scary clowns though?', weight: 0.6 },
+            { text: 'Are you serious right now?', weight: 0.4 },
+          ],
+        },
+      ],
+      0,
+    );
+
+    const engine = createEngine(leanRoot);
+    const firstFrame = stepFlight(engine, {
+      px: 0.5,
+      py: 0.5,
+      active: false,
+      dt: 1 / 60,
+      commitX: 0.28,
+      speedMultiplier: 1,
+      nowMs: 16,
+    });
+
+    expect(firstFrame.prefetchCandidates.length).toBeGreaterThan(0);
+    expect(
+      firstFrame.prefetchCandidates.some((c) =>
+        c.fullText.includes('Absolutely not, clowns are creepy.'),
+      ),
+    ).toBe(true);
+  });
 });

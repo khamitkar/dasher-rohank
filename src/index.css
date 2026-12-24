@@ -310,15 +310,47 @@ body,
 
 .hud-loading {
   position: absolute;
-  left: 12px;
-  top: 14px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  background: rgba(26, 24, 22, 0.84);
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(26, 24, 22, 0.88);
   color: var(--bg-paper);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   pointer-events: none;
+  box-shadow: 0 6px 20px rgba(26, 24, 22, 0.14);
+}
+
+.hud-error {
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #F6ECE9;
+  border: 1px solid rgba(155, 62, 46, 0.28);
+  color: #722A1E;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px rgba(26, 24, 22, 0.08);
+}
+
+.hud-error-btn {
+  border: none;
+  background: transparent;
+  color: #722A1E;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0 2px;
 }
 
 /* Popover backdrop & cards */

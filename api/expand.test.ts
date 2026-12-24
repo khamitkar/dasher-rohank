@@ -68,4 +68,25 @@ describe('api/expand handler', () => {
     expect(phrases[0]?.text).toBe('meet you downstairs in 5?');
     expect(phrases[1]?.tone).toBe('ask');
   });
+
+  it('parses lean 2-level root output (I + P only, zero N lines)', () => {
+    const sample = [
+      'I|Hard pass|decline|0.40',
+      'P|0.45|Absolutely not, clowns are creepy.',
+      'P|0.35|Hard pass on that.',
+      'P|0.20|No way, nightmare fuel.',
+      'I|Hell yes|agree|0.22',
+      'P|0.55|Wait, actually I am down!',
+      'P|0.45|Chaos night, let us go.',
+    ].join('\n');
+
+    const intents = parseCompactRoot(sample);
+    expect(intents).toHaveLength(2);
+    expect(intents[0]?.tag).toBe('Hard pass');
+    expect(intents[0]?.phrases).toHaveLength(3);
+    expect(intents[0]?.phrases[0]?.next).toBeUndefined();
+    expect(intents[1]?.tag).toBe('Hell yes');
+    expect(intents[1]?.phrases).toHaveLength(2);
+    expect(intents[1]?.phrases[0]?.next).toBeUndefined();
+  });
 });

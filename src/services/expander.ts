@@ -164,6 +164,10 @@ export class ThoughtExpander {
     return promise;
   }
 
+  getCachedRoot(context: string): readonly RawIntentSpec[] | undefined {
+    return this.rootCache.get(context.trim().toLowerCase());
+  }
+
   async expandRoot(context: string): Promise<readonly RawIntentSpec[] | null> {
     const cacheKey = context.trim().toLowerCase();
     const cached = this.rootCache.get(cacheKey);
