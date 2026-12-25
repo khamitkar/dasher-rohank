@@ -939,4 +939,39 @@ describe('flight engine invariants', () => {
       if (i > 0) expect(charColors[i]).not.toBe(charColors[i - 1]);
     }
   });
+
+  it('keeps 1-block and 2-block continuations strictly right of commitX on arrival under a braked leaf', () => {
+    const leafH = 0.68;
+
+    const single = buildPhraseNodes(
+      [{ text: 'Maybe I will grab some water.', weight: 1.0, tone: 'pivot' }],
+      'pivot',
+      0,
+      true,
+    );
+    const singlePhrase = single.find((n) => n.payload.kind === 'phrase');
+    const singleSpell = single.find((n) => n.payload.kind === 'spell_gate');
+    expect(singlePhrase).toBeDefined();
+    expect(singleSpell).toBeDefined();
+    expect(singleSpell?.hi ?? 0).toBe(1);
+    expect((singleSpell?.hi ?? 0) - (singleSpell?.lo ?? 0)).toBeCloseTo(0.28, 5);
+    expect(boxLeftEdge(((singlePhrase?.hi ?? 0) - (singlePhrase?.lo ?? 0)) * leafH)).toBeGreaterThan(0.28);
+
+    const pair = buildPhraseNodes(
+      [
+        { text: 'Want something casual or fancy?', weight: 0.9, tone: 'ask' },
+        { text: 'Let me know the address.', weight: 0.1, tone: 'agree' },
+      ],
+      'ask',
+      0,
+      true,
+    );
+    for (const node of pair) {
+      if (node.payload.kind === 'phrase') {
+        expect(boxLeftEdge((node.hi - node.lo) * leafH)).toBeGreaterThan(0.28);
+      }
+    }
+    const pairSpell = pair.find((n) => n.payload.kind === 'spell_gate');
+    expect(pairSpell).toBeDefined();
+  });
 });

@@ -35,7 +35,7 @@ export function layoutCenterOutward<T>(
 ): IntervalSlot<T>[] {
   if (items.length === 0) return [];
 
-  const clampedReserve = Math.max(0, Math.min(0.25, bottomReserve));
+  const clampedReserve = Math.max(0, Math.min(0.32, bottomReserve));
   const usableSpan = 1 - clampedReserve;
 
   const sorted = [...items]
@@ -62,11 +62,10 @@ export function layoutCenterOutward<T>(
   const rawTotal = ordered.reduce((sum, e) => sum + e.weight, 0);
   const props = ordered.map((e) => e.weight / rawTotal);
 
-  // Cap single-branch dominance when 3+ options exist so one heavily weighted
-  // intent (e.g. "Yes" on "would you like some water?") never expands wide enough
-  // to surround the crosshair when fully zoomed out.
-  if (props.length >= 3) {
-    const maxShare = 0.46;
+  // Cap single-branch dominance when 2+ options exist so one heavily weighted
+  // item never expands wide enough to surround the crosshair or auto-commit on arrival.
+  if (props.length >= 2) {
+    const maxShare = props.length === 2 ? 0.62 : 0.46;
     const clamped = new Array<boolean>(props.length).fill(false);
     for (let pass = 0; pass < props.length; pass += 1) {
       let excess = 0;
@@ -143,7 +142,7 @@ export function buildPhraseNodes(
   nowMs: number,
   includeSpellGate = true,
 ): ThoughtNode[] {
-  const reserve = includeSpellGate ? SPELL_RESERVE : 0;
+  const reserve = includeSpellGate ? (phrases.length === 1 ? 0.28 : SPELL_RESERVE) : 0;
   const slots = layoutCenterOutward(
     phrases.map((p) => ({ item: p, weight: p.weight })),
     reserve,

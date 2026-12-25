@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildPrompt,
+  filterRedundantPhrases,
   handleExpandRequest,
   isCompleteSignal,
   parseCompactContinue,
@@ -157,9 +158,11 @@ describe('api/expand handler', () => {
       partialWord: 'thinki',
     });
 
+    expect(prompt).toContain('SAME SPEAKER ONLY');
+    expect(prompt).toContain('INDEPENDENT OPTIONS & NATURAL COUNT (1 to 5 lines)');
     expect(prompt).toContain('REAL, common English word');
-    expect(prompt).toContain('Use the SAME most natural real word on all 5 lines');
-    expect(prompt).toContain('NEVER invent fake or awkward words');
+    expect(prompt).toContain('Reuse the SAME word on every line if only one fits');
+    expect(prompt).toContain('NEVER invent fake words');
     expect(prompt).toContain('"thinki"');
   });
 
@@ -335,18 +338,21 @@ describe('api/expand handler', () => {
       context: 'write me a story that will make me happy about dogs',
       typed: 'A golden retriever found a home.',
     });
-    expect(afterSentence).toContain('Start EVERY line with a capital letter');
-    expect(afterSentence).toContain('no telegraphic fragments');
-    expect(afterSentence).toContain('end with proper punctuation');
+    expect(afterSentence).toContain('SAME SPEAKER ONLY');
+    expect(afterSentence).toContain('INDEPENDENT OPTIONS');
+    expect(afterSentence).toContain('Start every line with a capital letter');
+    expect(afterSentence).toContain('1 to 5 lines');
+    expect(afterSentence).toContain('ending in ., !, or ?');
 
     const midSentence = buildPrompt({
       mode: 'continue',
       context: 'want to go beat up those bad guys?',
       typed: 'Count me in. gear up, we move at dawn. i will be',
     });
-    expect(midSentence).toContain('MID-SENTENCE');
-    expect(midSentence).toContain('start lowercase');
-    expect(midSentence).toContain('end with proper punctuation');
+    expect(midSentence).toContain('SAME SPEAKER ONLY');
+    expect(midSentence).toContain('INDEPENDENT OPTIONS & NATURAL COUNT (1 to 5 lines)');
+    expect(midSentence).toContain('Start lowercase');
+    expect(midSentence).toContain('ending cleanly with ., !, or ?');
   });
 
   it('recognizes DONE signal cleanly without false positives', () => {
@@ -363,21 +369,21 @@ describe('api/expand handler', () => {
       context: 'would you like some water?',
       typed: 'Yes, please, cold water would be great.',
     });
-    expect(doneEligible).toContain('output ONLY the single word: DONE');
+    expect(doneEligible).toContain('output ONLY: DONE');
 
     const emptyTyped = buildPrompt({
       mode: 'continue',
       context: 'would you like some water?',
       typed: '',
     });
-    expect(emptyTyped).not.toContain('output ONLY the single word: DONE');
+    expect(emptyTyped).not.toContain('output ONLY: DONE');
 
     const midSentence = buildPrompt({
       mode: 'continue',
       context: 'would you like some water?',
       typed: 'Yes, please bring',
     });
-    expect(midSentence).not.toContain('output ONLY the single word: DONE');
+    expect(midSentence).not.toContain('output ONLY: DONE');
 
     const partial = buildPrompt({
       mode: 'continue',
@@ -385,7 +391,29 @@ describe('api/expand handler', () => {
       typed: 'Yes, ple',
       partialWord: 'ple',
     });
-    expect(partial).not.toContain('output ONLY the single word: DONE');
+    expect(partial).not.toContain('output ONLY: DONE');
+  });
+
+  it('filters redundant rephrases of the previous sentence without ever emptying the list', () => {
+    const typed = "Yeah, I'm in — where are we thinking? Do you have a specific spot?";
+    const kept = filterRedundantPhrases(
+      [
+        { text: 'Do you have a specific spot in mind?', weight: 0.4, tone: 'ask' },
+        { text: 'I am flexible on the cuisine.', weight: 0.35, tone: 'pivot' },
+        { text: 'Let me know the address.', weight: 0.25, tone: 'agree' },
+      ],
+      typed,
+    );
+    expect(kept.map((p) => p.text)).toEqual([
+      'I am flexible on the cuisine.',
+      'Let me know the address.',
+    ]);
+
+    const allRedundant = filterRedundantPhrases(
+      [{ text: 'Do you have a specific spot in mind?', weight: 1, tone: 'ask' }],
+      typed,
+    );
+    expect(allRedundant).toHaveLength(1);
   });
 
   it('returns complete: true and empty phrases without fallback when Cerebras emits DONE', async () => {

@@ -223,6 +223,63 @@ export function parseCompactContinue(raw: string): RawPhraseSpec[] {
   return out;
 }
 
+const REDUNDANT_STOP_WORDS: ReadonlySet<string> = new Set([
+  'the',
+  'and',
+  'for',
+  'you',
+  'are',
+  'but',
+  'not',
+  'with',
+  'that',
+  'this',
+  'from',
+  'have',
+  'has',
+  'was',
+  'were',
+  'will',
+  'would',
+  'can',
+  'could',
+  'just',
+  'about',
+  'into',
+  'your',
+  'our',
+  'out',
+  'too',
+]);
+
+/**
+ * Drops continuation options that merely rephrase the last sentence of `typed`
+ * (e.g. re-asking "Do you have a specific spot in mind?"), never emptying the list.
+ */
+export function filterRedundantPhrases(
+  phrases: readonly RawPhraseSpec[],
+  typed: string,
+): RawPhraseSpec[] {
+  const lastSentence = typed.trim().split(/(?<=[.!?])\s+/).pop() ?? '';
+  const prevWords = new Set(
+    (lastSentence.toLowerCase().match(/[a-z]{3,}/g) ?? []).filter(
+      (w) => !REDUNDANT_STOP_WORDS.has(w),
+    ),
+  );
+  if (prevWords.size === 0) return [...phrases];
+
+  const kept = phrases.filter((phrase) => {
+    const contentWords = (phrase.text.toLowerCase().match(/[a-z]{3,}/g) ?? []).filter(
+      (w) => !REDUNDANT_STOP_WORDS.has(w),
+    );
+    if (contentWords.length < 3) return true;
+    const overlap = contentWords.filter((w) => prevWords.has(w)).length;
+    return overlap / contentWords.length < 0.65;
+  });
+
+  return kept.length > 0 ? kept : [...phrases];
+}
+
 export function isCompleteSignal(raw: string): boolean {
   const firstLine = raw
     .split(/\r?\n/)
@@ -259,79 +316,72 @@ export function buildPrompt(req: ExpandRequest): string {
     ].join('\n');
   }
 
+  const headerCtx = ctx.length > 0 ? `Message/prompt: "${ctx}"` : 'Free writing (no prompt).';
+
   if (req.partialWord) {
     return [
-      `The user typed "${req.partialWord}" at the end of Written. Finish that partial word into a REAL, common English word and finish the sentence grammatically (3-8 words per line, ending in ., !, or ?).`,
-      'RULES:',
-      `- ALL 5 chunks MUST start with a real English word beginning with "${req.partialWord}".`,
-      '- Use the SAME most natural real word on all 5 lines if only one fits (e.g. all 5 starting with "tomorrow ..."), varying the ideas after it. NEVER invent fake or awkward words.',
-      '- Write natural English (never drop a/an/the) and never repeat words before the partial word.',
-      'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
+      'You are predicting the next completion for ONE person ("You") typing in Thought-Space Dasher.',
+      'The user will pick AT MOST ONE line to complete the partial word at the end of "Your draft so far".',
+      'STRICT RULES:',
+      '1. SAME SPEAKER ONLY: Keep writing AS "You". NEVER reply to "Your draft so far" as the other person.',
+      `2. PARTIAL WORD: Every line MUST start with a REAL, common English word beginning with "${req.partialWord}" and finish the sentence grammatically (3-8 words, ending in ., !, or ?). Reuse the SAME word on every line if only one fits; NEVER invent fake words.`,
+      '3. INDEPENDENT OPTIONS & NATURAL COUNT (1 to 5 lines): Each line is a standalone alternative appended directly after "Your draft so far" — NEVER refer to or depend on another line. Output ONLY genuinely natural options (1 to 5 lines; do not pad with filler).',
+      '4. Keep normal English articles (a/an/the) and never repeat words before the partial word.',
+      'Format ONLY lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
       'Example for ending "tomo":',
-      'agree|0.34|tomorrow afternoon works great.',
-      'ask|0.24|tomorrow around 7 maybe?',
-      ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
-      `Written: "${typed}"`,
+      'agree|0.55|tomorrow afternoon works great.',
+      'ask|0.45|tomorrow around 7 maybe?',
+      headerCtx,
+      `Your draft so far: "${typed}"`,
     ].join('\n');
   }
 
-  const intentHint = req.intentTag ? `Tone direction: ${req.intentTag}.` : '';
   const endsSentence = typed.length === 0 || /[.!?]["'”’)]*$/.test(typed);
   if (endsSentence && typed.length > 0) {
     return [
-      'First decide whether Written ALREADY completely answers or finishes Context.',
-      '- If Written is already a complete, natural response to Context (e.g. a clear yes/no reply to a simple question, a complete message with a clear answer/plan, or a story that reached a natural ending) and adding more would feel like unnecessary filler, output ONLY the single word: DONE',
-      '- Otherwise, give 5 distinct NEXT sentences continuing directly after Written, matching the style and topic of Context (story, text reply, email, etc.).',
-      'RULES (when continuing):',
-      '- Written just ended a sentence. Start EVERY line with a capital letter.',
-      '- Write natural, grammatical English (keep normal words like a/an/the/his/she — no telegraphic fragments).',
-      '- Keep each sentence crisp (4-9 words) and end with proper punctuation (., !, or ?).',
-      '- Advance the story or thought; never repeat ideas already in Written.',
-      'Format ONLY 5 lines: tone|weight|sentence (tone: agree/pivot/ask/decline/playful)',
-      'agree|0.34|He trotted inside and sniffed every corner.',
-      'playful|0.24|Before long, his tail thumped the floor.',
-      ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
-      `Written: "${typed}"`,
-      intentHint,
-    ]
-      .filter((line) => line.length > 0)
-      .join('\n');
+      'You are predicting the next sentence for ONE person ("You") writing in Thought-Space Dasher.',
+      'The user will pick AT MOST ONE line to append directly after "Your draft so far".',
+      'STRICT RULES:',
+      '1. SAME SPEAKER ONLY: Keep writing AS "You". NEVER answer or react to "Your draft so far" as the other person.',
+      '2. INDEPENDENT OPTIONS: Every line must make complete sense attached directly after "Your draft so far" on its own. NEVER refer to another line you wrote (never use "it", "that", or "there" unless already named in Message/prompt or Your draft so far).',
+      '3. VARY COUNT (0 to 5) — ZERO FILLER:',
+      '   - If "Your draft so far" already completely answers Message/prompt (e.g. already gave a clear answer, reason, question, or polite sign-off) and adding more is unnecessary, output ONLY: DONE',
+      '   - Otherwise output ONLY genuinely distinct, natural next sentences (1 to 5 lines; prefer 2-4 strong options over padded filler).',
+      '4. NO REPETITION: Never rephrase or re-ask something already in "Your draft so far".',
+      '5. GRAMMAR: Start every line with a capital letter, use full natural English (keep a/an/the), crisp 4-9 words, ending in ., !, or ?.',
+      'Output ONLY lines: tone|weight|sentence (tone: agree/pivot/ask/decline/playful), OR the single word DONE.',
+      'Example (Message/prompt: "Coffee later?", Your draft so far: "Sure, I am free after 3."):',
+      'ask|0.40|Want to try the cafe on 12th Main?',
+      'pivot|0.35|I could also meet closer to your office.',
+      'agree|0.25|Just text me when you head out.',
+      headerCtx,
+      `Your draft so far: "${typed}"`,
+    ].join('\n');
   }
 
   if (endsSentence) {
     return [
-      'Give 5 distinct NEXT sentences continuing directly after Written, matching the style and topic of Context (story, text reply, email, etc.).',
-      'RULES:',
-      '- Written just ended a sentence. Start EVERY line with a capital letter.',
-      '- Write natural, grammatical English (keep normal words like a/an/the/his/she — no telegraphic fragments).',
-      '- Keep each sentence crisp (4-9 words) and end with proper punctuation (., !, or ?).',
-      '- Advance the story or thought; never repeat ideas already in Written.',
-      'Format ONLY 5 lines: tone|weight|sentence (tone: agree/pivot/ask/decline/playful)',
-      'agree|0.34|He trotted inside and sniffed every corner.',
-      'playful|0.24|Before long, his tail thumped the floor.',
-      ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
-      `Written: "${typed}"`,
-      intentHint,
-    ]
-      .filter((line) => line.length > 0)
-      .join('\n');
+      'Give 2 to 5 distinct opening sentences matching Message/prompt (capitalized, natural English with a/an/the, 4-9 words, ending in ., !, or ?).',
+      'Format ONLY lines: tone|weight|sentence (tone: agree/pivot/ask/decline/playful)',
+      headerCtx,
+    ].join('\n');
   }
 
   return [
-    'Give 5 distinct continuations finishing the incomplete sentence at the end of Written, matching the style and topic of Context.',
-    'RULES:',
-    '- Written stops MID-SENTENCE. Continue grammatically right after its last word (start lowercase unless "I" or a proper noun).',
-    '- Write natural, grammatical English (never drop a/an/the) and end with proper punctuation (., !, or ?).',
-    '- Keep each continuation crisp (3-8 words) and never repeat words already at the end of Written.',
-    'Format ONLY 5 lines: tone|weight|continuation (tone: agree/pivot/ask/decline/playful)',
-    'agree|0.34|there in ten minutes.',
-    'ask|0.24|bringing snacks too, or just drinks?',
-    ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
-    `Written: "${typed}"`,
-    intentHint,
-  ]
-    .filter((line) => line.length > 0)
-    .join('\n');
+    'You are predicting how ONE person ("You") finishes the incomplete sentence at the end of "Your draft so far" in Thought-Space Dasher.',
+    'The user will pick AT MOST ONE line to append directly after "Your draft so far".',
+    'STRICT RULES:',
+    '1. SAME SPEAKER ONLY: Keep writing AS "You" continuing the exact same incomplete sentence.',
+    '2. INDEPENDENT OPTIONS & NATURAL COUNT (1 to 5 lines): Each line is a standalone completion directly after the last word of "Your draft so far" — NEVER refer to another line. Output ONLY genuinely natural completions (1 to 5 lines; if the prefix strongly constrains the ending, 2-3 lines is better than filler).',
+    '3. GRAMMAR: Start lowercase unless "I" or a proper noun. Use full natural English (never drop a/an/the), crisp 3-8 words, ending cleanly with ., !, or ? (one single sentence — do not tack on a second sentence).',
+    '4. Never repeat words already at the end of "Your draft so far".',
+    'Format ONLY lines: tone|weight|continuation (tone: agree/pivot/ask/decline/playful)',
+    'Example (Your draft so far: "Sounds good, I will be"):',
+    'agree|0.55|there in ten minutes.',
+    'ask|0.45|bringing snacks too, or just drinks?',
+    headerCtx,
+    `Your draft so far: "${typed}"`,
+  ].join('\n');
 }
 
 function localFallbackPhrases(
@@ -418,6 +468,7 @@ async function callCerebrasModel(
   prompt: string,
   maxOutputTokens: number,
   timeoutMs: number,
+  temperature: number,
 ): Promise<ProviderCallResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -432,7 +483,7 @@ async function callCerebrasModel(
       body: JSON.stringify({
         model,
         messages: [{ role: 'user', content: prompt }],
-        temperature: 0.7,
+        temperature,
         max_completion_tokens: maxOutputTokens,
         reasoning_effort: model === 'gpt-oss-120b' ? 'low' : 'none',
       }),
@@ -474,6 +525,7 @@ async function callGroqModel(
   prompt: string,
   maxOutputTokens: number,
   timeoutMs: number,
+  temperature: number,
 ): Promise<ProviderCallResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -492,7 +544,7 @@ async function callGroqModel(
       body: JSON.stringify({
         model,
         messages: [{ role: 'user', content: prompt }],
-        temperature: 0.7,
+        temperature,
         max_completion_tokens: maxOutputTokens,
         ...reasoningParams,
       }),
@@ -752,6 +804,7 @@ export async function handleExpandRequest(
   }
 
   const prompt = buildPrompt(req);
+  const temperature = isRoot ? 0.65 : 0.55;
   let lastError = 'Language model unavailable';
   let cerebrasBlocked = false;
   let groqBlocked = false;
@@ -762,9 +815,23 @@ export async function handleExpandRequest(
     const callStarted = Date.now();
     const result =
       step.provider === 'cerebras'
-        ? await callCerebrasModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs)
+        ? await callCerebrasModel(
+            step.model,
+            step.apiKey,
+            prompt,
+            step.maxOutputTokens,
+            step.timeoutMs,
+            temperature,
+          )
         : step.provider === 'groq'
-          ? await callGroqModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs)
+          ? await callGroqModel(
+              step.model,
+              step.apiKey,
+              prompt,
+              step.maxOutputTokens,
+              step.timeoutMs,
+              temperature,
+            )
           : await callGeminiModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs);
 
     if (!result.ok) {
@@ -806,7 +873,8 @@ export async function handleExpandRequest(
       };
     }
 
-    const phrases = parseCompactContinue(result.text);
+    const parsed = parseCompactContinue(result.text);
+    const phrases = req.partialWord ? parsed : filterRedundantPhrases(parsed, req.typed);
     if (phrases.length > 0) {
       return { mode: 'continue', phrases, source: step.provider, model: step.model, latencyMs };
     }
