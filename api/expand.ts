@@ -223,6 +223,16 @@ export function parseCompactContinue(raw: string): RawPhraseSpec[] {
   return out;
 }
 
+export function isCompleteSignal(raw: string): boolean {
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith('```'));
+  if (!firstLine) return false;
+  const cleaned = firstLine.replace(/^[*_`"'“”‘’<>[\]()\s]+|[*_`"'“”‘’<>[\]().,!?;:\s]+$/g, '');
+  return cleaned.toUpperCase() === 'DONE';
+}
+
 export function buildPrompt(req: ExpandRequest): string {
   const ctx = req.context.trim();
   const typed = req.typed.trim();
@@ -267,6 +277,27 @@ export function buildPrompt(req: ExpandRequest): string {
 
   const intentHint = req.intentTag ? `Tone direction: ${req.intentTag}.` : '';
   const endsSentence = typed.length === 0 || /[.!?]["'”’)]*$/.test(typed);
+  if (endsSentence && typed.length > 0) {
+    return [
+      'First decide whether Written ALREADY completely answers or finishes Context.',
+      '- If Written is already a complete, natural response to Context (e.g. a clear yes/no reply to a simple question, a complete message with a clear answer/plan, or a story that reached a natural ending) and adding more would feel like unnecessary filler, output ONLY the single word: DONE',
+      '- Otherwise, give 5 distinct NEXT sentences continuing directly after Written, matching the style and topic of Context (story, text reply, email, etc.).',
+      'RULES (when continuing):',
+      '- Written just ended a sentence. Start EVERY line with a capital letter.',
+      '- Write natural, grammatical English (keep normal words like a/an/the/his/she — no telegraphic fragments).',
+      '- Keep each sentence crisp (4-9 words) and end with proper punctuation (., !, or ?).',
+      '- Advance the story or thought; never repeat ideas already in Written.',
+      'Format ONLY 5 lines: tone|weight|sentence (tone: agree/pivot/ask/decline/playful)',
+      'agree|0.34|He trotted inside and sniffed every corner.',
+      'playful|0.24|Before long, his tail thumped the floor.',
+      ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
+      `Written: "${typed}"`,
+      intentHint,
+    ]
+      .filter((line) => line.length > 0)
+      .join('\n');
+  }
+
   if (endsSentence) {
     return [
       'Give 5 distinct NEXT sentences continuing directly after Written, matching the style and topic of Context (story, text reply, email, etc.).',
@@ -758,6 +789,21 @@ export async function handleExpandRequest(
       }
       lastError = `Unparseable root output from ${step.provider} ${step.model}`;
       continue;
+    }
+
+    const allowsComplete =
+      !req.partialWord &&
+      req.typed.trim().length > 0 &&
+      /[.!?]["'”’)]*$/.test(req.typed.trim());
+    if (allowsComplete && isCompleteSignal(result.text)) {
+      return {
+        mode: 'continue',
+        phrases: [],
+        complete: true,
+        source: step.provider,
+        model: step.model,
+        latencyMs,
+      };
     }
 
     const phrases = parseCompactContinue(result.text);

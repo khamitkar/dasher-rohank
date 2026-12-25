@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildPrompt,
   handleExpandRequest,
+  isCompleteSignal,
   parseCompactContinue,
   parseCompactRoot,
   resolveClientCredentials,
@@ -346,5 +347,82 @@ describe('api/expand handler', () => {
     expect(midSentence).toContain('MID-SENTENCE');
     expect(midSentence).toContain('start lowercase');
     expect(midSentence).toContain('end with proper punctuation');
+  });
+
+  it('recognizes DONE signal cleanly without false positives', () => {
+    expect(isCompleteSignal('DONE')).toBe(true);
+    expect(isCompleteSignal('  done.  ')).toBe(true);
+    expect(isCompleteSignal('```\nDONE\n```')).toBe(true);
+    expect(isCompleteSignal('agree|0.4|Done for the day.')).toBe(false);
+    expect(isCompleteSignal('')).toBe(false);
+  });
+
+  it('includes DONE completion rule only on sentence-ending non-empty non-partial continuations', () => {
+    const doneEligible = buildPrompt({
+      mode: 'continue',
+      context: 'would you like some water?',
+      typed: 'Yes, please, cold water would be great.',
+    });
+    expect(doneEligible).toContain('output ONLY the single word: DONE');
+
+    const emptyTyped = buildPrompt({
+      mode: 'continue',
+      context: 'would you like some water?',
+      typed: '',
+    });
+    expect(emptyTyped).not.toContain('output ONLY the single word: DONE');
+
+    const midSentence = buildPrompt({
+      mode: 'continue',
+      context: 'would you like some water?',
+      typed: 'Yes, please bring',
+    });
+    expect(midSentence).not.toContain('output ONLY the single word: DONE');
+
+    const partial = buildPrompt({
+      mode: 'continue',
+      context: 'would you like some water?',
+      typed: 'Yes, ple',
+      partialWord: 'ple',
+    });
+    expect(partial).not.toContain('output ONLY the single word: DONE');
+  });
+
+  it('returns complete: true and empty phrases without fallback when Cerebras emits DONE', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'DONE' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await handleExpandRequest(
+        {
+          mode: 'continue',
+          context: 'would you like some water?',
+          typed: 'Yes, please, cold water would be great.',
+        },
+        { cerebrasKey: 'csk-test', groqKey: 'gsk_test', geminiKey: 'AIza_test' },
+      );
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain('api.cerebras.ai');
+      expect(res.mode).toBe('continue');
+      expect(res.source).toBe('cerebras');
+      if (res.mode === 'continue') {
+        expect(res.complete).toBe(true);
+        expect(res.phrases).toEqual([]);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

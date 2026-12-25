@@ -17,7 +17,8 @@ export type NodePayload =
     }
   | { readonly kind: 'spell_gate' }
   | { readonly kind: 'char'; readonly ch: string }
-  | { readonly kind: 'spell_exit' };
+  | { readonly kind: 'spell_exit' }
+  | { readonly kind: 'complete' };
 
 export type ExpandState = 'idle' | 'pending' | 'ready';
 
@@ -116,6 +117,7 @@ export type ExpandResponse =
   | {
       readonly mode: 'continue';
       readonly phrases: readonly RawPhraseSpec[];
+      readonly complete?: boolean;
       readonly source: ExpandSource;
       readonly model: string;
       readonly latencyMs: number;

@@ -12,6 +12,7 @@ import {
   undoLastCommit,
 } from './flight';
 import {
+  buildCompletedChildren,
   buildPhraseNodes,
   buildRootFromIntents,
   buildSpellChildren,
@@ -19,6 +20,7 @@ import {
   SPELL_RESERVE,
 } from './layout';
 import { CONTEXT_PRESETS } from './presets';
+import { assignSiblingColorIds } from './renderer';
 import type { ThoughtNode } from './types';
 
 function makeDinnerEngine() {
@@ -795,5 +797,146 @@ describe('flight engine invariants', () => {
         ...mkChars('abc'),
       ]),
     ).toBe('Hello. abc');
+  });
+
+  it('keeps dominant intent strictly right of crosshair when fully zoomed out on skewed prompts', () => {
+    const skewedRoot = buildRootFromIntents(
+      [
+        { tag: 'Yes', tone: 'agree', weight: 0.85, phrases: [{ text: 'Yes, please.', weight: 1, tone: 'agree' }] },
+        { tag: 'No', tone: 'decline', weight: 0.05, phrases: [{ text: 'No thanks.', weight: 1, tone: 'decline' }] },
+        { tag: 'Sparkling', tone: 'ask', weight: 0.04, phrases: [{ text: 'Is it sparkling?', weight: 1, tone: 'ask' }] },
+        { tag: 'Later', tone: 'pivot', weight: 0.03, phrases: [{ text: 'Maybe later.', weight: 1, tone: 'pivot' }] },
+        { tag: 'Playful', tone: 'playful', weight: 0.03, phrases: [{ text: 'Only with ice!', weight: 1, tone: 'playful' }] },
+      ],
+      0,
+    );
+
+    const children = skewedRoot.children ?? [];
+    for (const child of children) {
+      if (child.payload.kind === 'intent') {
+        expect(boxLeftEdge(child.hi - child.lo)).toBeGreaterThan(0.35);
+      }
+    }
+  });
+
+  it('brakes softly on complete end-stop with zero extra text or prefetches, while allowing A-Z spell entry', () => {
+    const p1: ThoughtNode = {
+      id: 'p1',
+      payload: { kind: 'phrase', text: 'Yes, please, cold water would be great.', tone: 'agree' },
+      lo: 0.25,
+      hi: 0.75,
+      bornAt: 0,
+      children: buildCompletedChildren(100),
+      expandState: 'ready',
+    };
+    const root: ThoughtNode = {
+      id: 'rt',
+      payload: { kind: 'root' },
+      lo: 0,
+      hi: 1,
+      bornAt: 0,
+      children: [p1],
+      expandState: 'ready',
+    };
+
+    const engine = createEngine(root);
+    const prefetched: string[] = [];
+    for (let i = 0; i < 180; i += 1) {
+      const res = stepFlight(engine, {
+        px: 0.92,
+        py: 0.4,
+        active: true,
+        dt: 1 / 60,
+        commitX: 0.28,
+        speedMultiplier: 1.2,
+        nowMs: i * 16,
+      });
+      expect(res.waitingOnHorizon).toBe(false);
+      for (const c of res.prefetchCandidates) prefetched.push(c.nodeId);
+    }
+
+    expect(prefetched).toEqual([]);
+    expect(engine.committedText).toBe('Yes, please, cold water would be great.');
+    expect(engine.inSpellMode).toBe(false);
+
+    // Steer down into A-Z Spell lane below the complete card -> expands and enters spell mode
+    const spellGate = p1.children?.find((c) => c.payload.kind === 'spell_gate');
+    for (let i = 0; i < 180 && !engine.inSpellMode; i += 1) {
+      const span = engine.rootY1 - engine.rootY0;
+      const inP1 = engine.root.id === p1.id;
+      const p1Y0 = inP1 ? engine.rootY0 : engine.rootY0 + p1.lo * span;
+      const p1H = inP1 ? span : (p1.hi - p1.lo) * span;
+      const spellMidY = Math.max(0.1, Math.min(0.95, p1Y0 + 0.9 * p1H));
+      stepFlight(engine, {
+        px: 0.9,
+        py: spellMidY,
+        active: true,
+        dt: 1 / 60,
+        commitX: 0.28,
+        speedMultiplier: 1.0,
+        nowMs: 3000 + i * 16,
+      });
+    }
+    expect(spellGate?.children?.length ?? 0).toBeGreaterThan(20);
+    expect(engine.inSpellMode).toBe(true);
+  });
+
+  it('assigns distinct colors to every pair of sibling/parent bars sharing a boundary', () => {
+    const mk = (id: string, payload: ThoughtNode['payload']): ThoughtNode => ({
+      id,
+      payload,
+      lo: 0,
+      hi: 1,
+      bornAt: 0,
+      children: null,
+      expandState: 'ready',
+    });
+
+    // (a) 5 identical-tone agree siblings under an agree parent (colorId 0) + spell_gate
+    const agreeKids: ThoughtNode[] = [
+      mk('1', { kind: 'phrase', text: 'One.', tone: 'agree' }),
+      mk('2', { kind: 'phrase', text: 'Two.', tone: 'agree' }),
+      mk('3', { kind: 'phrase', text: 'Three.', tone: 'agree' }),
+      mk('4', { kind: 'phrase', text: 'Four.', tone: 'agree' }),
+      mk('5', { kind: 'phrase', text: 'Five.', tone: 'agree' }),
+      mk('sp', { kind: 'spell_gate' }),
+    ];
+    const agreeColors = assignSiblingColorIds(agreeKids, 0);
+    for (let i = 0; i < agreeColors.length; i += 1) {
+      expect(agreeColors[i]).not.toBe(0);
+      if (i > 0) expect(agreeColors[i]).not.toBe(agreeColors[i - 1]);
+    }
+
+    // (b) intent + phrase nesting + (c) bottom phrase touching spell_gate
+    const intentNode = mk('in', { kind: 'intent', tag: 'Yes', tone: 'ask' });
+    const [intentColor] = assignSiblingColorIds([intentNode], -1);
+    const phraseKids = buildPhraseNodes(
+      [
+        { text: 'First.', weight: 0.4, tone: 'ask' },
+        { text: 'Second.', weight: 0.35, tone: 'ask' },
+        { text: 'Third.', weight: 0.25, tone: 'neutral' },
+      ],
+      'ask',
+      0,
+      true,
+    );
+    const phraseColors = assignSiblingColorIds(phraseKids, intentColor ?? 1);
+    for (let i = 0; i < phraseColors.length; i += 1) {
+      expect(phraseColors[i]).not.toBe(intentColor);
+      if (i > 0) expect(phraseColors[i]).not.toBe(phraseColors[i - 1]);
+    }
+
+    // (d) complete touching spell_gate
+    const doneKids = buildCompletedChildren(0);
+    const doneColors = assignSiblingColorIds(doneKids, 0);
+    expect(doneColors[0]).not.toBe(doneColors[1]);
+
+    // (e) all 27 char bars under a char parent (200)
+    const charKids = buildSpellChildren('a', true, 0);
+    const charColors = assignSiblingColorIds(charKids, 200);
+    for (let i = 0; i < charColors.length; i += 1) {
+      expect(charColors[i]).not.toBe(200);
+      if (i > 0) expect(charColors[i]).not.toBe(charColors[i - 1]);
+    }
   });
 });

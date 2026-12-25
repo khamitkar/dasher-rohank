@@ -17,7 +17,7 @@ import {
   stepFlight,
   undoLastCommit,
 } from './engine/flight';
-import { buildPhraseNodes, buildRootFromIntents } from './engine/layout';
+import { buildCompletedChildren, buildPhraseNodes, buildRootFromIntents } from './engine/layout';
 import { CONTEXT_PRESETS } from './engine/presets';
 import { renderFlightCanvas } from './engine/renderer';
 import type { EngineState, PrefetchCandidate, RawIntentSpec } from './engine/types';
@@ -144,7 +144,11 @@ export default function App() {
       for (const c of candidates) {
         void expander
           .expandContinue(currentCtx, c.fullText, c.intentTag, c.tone, c.partialWord)
-          .then((phrases) => {
+          .then(({ phrases, complete }) => {
+            if (complete) {
+              attachChildren(engineRef.current, c.nodeId, buildCompletedChildren(performance.now()));
+              return;
+            }
             if (phrases.length === 0) {
               resetPendingNode(engineRef.current, c.nodeId);
               return;
@@ -788,9 +792,6 @@ export default function App() {
               onChange={(e) => setSpeedMultiplier(Number(e.target.value))}
               className="range-slider"
             />
-            <p className="help-note">
-              Capped to live AI speed (~{Math.round(status.emaLatencyMs)}ms) + next-3-month speedups.
-            </p>
           </div>
 
           <div className="setting-group">

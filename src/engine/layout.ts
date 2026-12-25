@@ -59,7 +59,39 @@ export function layoutCenterOutward<T>(
     }
   }
 
-  const totalWeight = ordered.reduce((sum, e) => sum + e.weight, 0);
+  const rawTotal = ordered.reduce((sum, e) => sum + e.weight, 0);
+  const props = ordered.map((e) => e.weight / rawTotal);
+
+  // Cap single-branch dominance when 3+ options exist so one heavily weighted
+  // intent (e.g. "Yes" on "would you like some water?") never expands wide enough
+  // to surround the crosshair when fully zoomed out.
+  if (props.length >= 3) {
+    const maxShare = 0.46;
+    const clamped = new Array<boolean>(props.length).fill(false);
+    for (let pass = 0; pass < props.length; pass += 1) {
+      let excess = 0;
+      let unclampedTotal = 0;
+      for (let i = 0; i < props.length; i += 1) {
+        if (clamped[i]) continue;
+        const p = props[i] ?? 0;
+        if (p > maxShare) {
+          excess += p - maxShare;
+          props[i] = maxShare;
+          clamped[i] = true;
+        } else {
+          unclampedTotal += p;
+        }
+      }
+      if (excess <= 1e-9 || unclampedTotal <= 1e-9) break;
+      for (let i = 0; i < props.length; i += 1) {
+        if (!clamped[i]) {
+          const p = props[i] ?? 0;
+          props[i] = p + (p / unclampedTotal) * excess;
+        }
+      }
+    }
+  }
+
   const result: IntervalSlot<T>[] = [];
   let cursor = 0;
 
@@ -67,7 +99,7 @@ export function layoutCenterOutward<T>(
     const entry = ordered[i];
     if (!entry) continue;
     const isLast = i === ordered.length - 1;
-    const share = (entry.weight / totalWeight) * usableSpan;
+    const share = (props[i] ?? 0) * usableSpan;
     const hi = isLast ? usableSpan : cursor + share;
     result.push({ item: entry.item, lo: cursor, hi });
     cursor = hi;
@@ -77,6 +109,33 @@ export function layoutCenterOutward<T>(
 }
 
 export const SPELL_RESERVE = 0.075;
+
+/**
+ * Terminal children attached when the LLM signals a response is complete:
+ * a soft end-stop card taking 80% plus the A-Z Spell escape lane below.
+ */
+export function buildCompletedChildren(nowMs: number): ThoughtNode[] {
+  return [
+    {
+      id: makeNodeId('dn'),
+      payload: { kind: 'complete' },
+      lo: 0,
+      hi: 0.8,
+      bornAt: nowMs,
+      children: [],
+      expandState: 'ready',
+    },
+    {
+      id: makeNodeId('sp'),
+      payload: { kind: 'spell_gate' },
+      lo: 0.8,
+      hi: 1,
+      bornAt: nowMs,
+      children: null,
+      expandState: 'idle',
+    },
+  ];
+}
 
 export function buildPhraseNodes(
   phrases: readonly RawPhraseSpec[],

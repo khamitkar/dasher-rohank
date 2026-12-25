@@ -16,61 +16,49 @@ export interface RenderOptions {
   readonly showHint: boolean;
 }
 
-interface TonePalette {
-  readonly fillEven: string;
-  readonly fillOdd: string;
+interface NodeStyle {
+  readonly fill: string;
   readonly accent: string;
-  readonly tagInk: string;
+  readonly ink: string;
 }
 
-// Calm warm editorial palette — high legibility in daylight, zero neon or purple-on-dark
-const TONE_PALETTE: Readonly<Record<ToneKey, TonePalette>> = {
-  agree: {
-    fillEven: '#DCE9DD',
-    fillOdd: '#CEE0D0',
-    accent: '#2D6A44',
-    tagInk: '#1B492D',
-  },
-  pivot: {
-    fillEven: '#F3E5CE',
-    fillOdd: '#E9D6B7',
-    accent: '#9A5B13',
-    tagInk: '#6E3F0A',
-  },
-  ask: {
-    fillEven: '#DAE6F1',
-    fillOdd: '#C9DBEB',
-    accent: '#255885',
-    tagInk: '#173C5E',
-  },
-  decline: {
-    fillEven: '#F1DDD7',
-    fillOdd: '#E7CCC4',
-    accent: '#9B3E2E',
-    tagInk: '#722A1E',
-  },
-  playful: {
-    fillEven: '#EFE8CF',
-    fillOdd: '#E5DCBA',
-    accent: '#7D6517',
-    tagInk: '#59460B',
-  },
-  neutral: {
-    fillEven: '#EAE6DD',
-    fillOdd: '#DFDAD0',
-    accent: '#57524A',
-    tagInk: '#3A3630',
-  },
+// 6 distinct warm editorial fills so any two adjacent bars (or parent/child) never share a color
+const THOUGHT_PALETTE: readonly NodeStyle[] = [
+  { fill: '#D5E7D7', accent: '#2D6A44', ink: '#1B492D' }, // 0: sage (agree)
+  { fill: '#D4E4F2', accent: '#255885', ink: '#173C5E' }, // 1: sky (ask)
+  { fill: '#F3DFC1', accent: '#9A5B13', ink: '#6E3F0A' }, // 2: amber (pivot)
+  { fill: '#F2D6CE', accent: '#9B3E2E', ink: '#722A1E' }, // 3: terracotta (decline)
+  { fill: '#EFE7B8', accent: '#7D6517', ink: '#59460B' }, // 4: buttercup (playful)
+  { fill: '#DDD9EE', accent: '#53458A', ink: '#362B61' }, // 5: lavender (neutral)
+];
+
+const TONE_TO_COLOR_IDX: Readonly<Record<ToneKey, number>> = {
+  agree: 0,
+  ask: 1,
+  pivot: 2,
+  decline: 3,
+  playful: 4,
+  neutral: 5,
 };
+
+const CHAR_STYLES: readonly NodeStyle[] = [
+  { fill: '#F0ECE3', accent: '#5F5951', ink: '#1A1816' }, // 200: cream
+  { fill: '#DCE8F0', accent: '#255885', ink: '#1A1816' }, // 201: soft sky
+  { fill: '#DDECDD', accent: '#2D6A44', ink: '#1A1816' }, // 202: soft sage
+];
+
+const ROOT_COLOR_ID = -1;
+const SPELL_GATE_COLOR_ID = 100;
+const SPELL_EXIT_COLOR_ID = 101;
+const COMPLETE_COLOR_ID = 102;
 
 const CANVAS_BG = '#F6F3EC';
 const INK_PRIMARY = '#1A1816';
 const INK_MUTED = '#5F5951';
-const BORDER_COLOR = 'rgba(26, 24, 22, 0.11)';
-const SPELL_FILL_EVEN = '#E7E2D8';
-const SPELL_FILL_ODD = '#DDD7CB';
-const SPELL_EXIT_FILL = '#24211E';
-const SPELL_EXIT_INK = '#F6F3EC';
+const BORDER_COLOR = 'rgba(26, 24, 22, 0.14)';
+const SPELL_GATE_STYLE: NodeStyle = { fill: '#D8D0C1', accent: '#5F5951', ink: INK_PRIMARY };
+const SPELL_EXIT_STYLE: NodeStyle = { fill: '#24211E', accent: '#D8A24A', ink: '#F6F3EC' };
+const COMPLETE_STYLE: NodeStyle = { fill: '#FAF8F3', accent: '#2D6A44', ink: '#1B492D' };
 
 const FONT_SANS = '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 const FONT_MONO = '"JetBrains Mono", ui-monospace, SFMono-Regular, monospace';
@@ -161,38 +149,106 @@ function wrapCleanLines(
   return lines;
 }
 
-function fillForNode(node: ThoughtNode, depth: number): { fill: string; accent: string; ink: string } {
+/**
+ * Assigns distinct color IDs across sibling bars and against their parent so
+ * no two bars sharing a vertical or horizontal boundary ever share a color.
+ */
+export function assignSiblingColorIds(
+  children: readonly ThoughtNode[],
+  parentColorId: number,
+): number[] {
+  const result: number[] = [];
+  let prevId = -1;
+  let prevPrevId = -1;
+
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!child) continue;
+    const p = child.payload;
+    let colorId: number;
+
+    switch (p.kind) {
+      case 'root':
+        colorId = ROOT_COLOR_ID;
+        break;
+      case 'spell_gate':
+        colorId = SPELL_GATE_COLOR_ID;
+        break;
+      case 'spell_exit':
+        colorId = SPELL_EXIT_COLOR_ID;
+        break;
+      case 'complete':
+        colorId = COMPLETE_COLOR_ID;
+        break;
+      case 'char': {
+        let candidate = 200 + (i % CHAR_STYLES.length);
+        for (let step = 0; step < CHAR_STYLES.length; step += 1) {
+          if (candidate !== parentColorId && candidate !== prevId) break;
+          candidate = 200 + ((candidate - 200 + 1) % CHAR_STYLES.length);
+        }
+        colorId = candidate;
+        break;
+      }
+      case 'intent':
+      case 'phrase': {
+        const pref = TONE_TO_COLOR_IDX[p.tone];
+        let picked = pref;
+        let foundStrict = false;
+        for (let k = 0; k < THOUGHT_PALETTE.length; k += 1) {
+          const cand = (pref + k) % THOUGHT_PALETTE.length;
+          if (cand !== parentColorId && cand !== prevId && cand !== prevPrevId) {
+            picked = cand;
+            foundStrict = true;
+            break;
+          }
+        }
+        if (!foundStrict) {
+          for (let k = 0; k < THOUGHT_PALETTE.length; k += 1) {
+            const cand = (pref + k) % THOUGHT_PALETTE.length;
+            if (cand !== parentColorId && cand !== prevId) {
+              picked = cand;
+              break;
+            }
+          }
+        }
+        colorId = picked;
+        break;
+      }
+      default: {
+        const _exhaustive: never = p;
+        return _exhaustive;
+      }
+    }
+
+    result.push(colorId);
+    prevPrevId = prevId;
+    prevId = colorId;
+  }
+
+  return result;
+}
+
+function styleForColorId(node: ThoughtNode, colorId: number): NodeStyle {
   const p = node.payload;
-  const isOdd = depth % 2 === 1;
   switch (p.kind) {
     case 'root':
       return { fill: CANVAS_BG, accent: INK_MUTED, ink: INK_PRIMARY };
+    case 'spell_gate':
+      return SPELL_GATE_STYLE;
+    case 'spell_exit':
+      return SPELL_EXIT_STYLE;
+    case 'complete':
+      return COMPLETE_STYLE;
+    case 'char':
+      return CHAR_STYLES[(Math.max(0, colorId - 200)) % CHAR_STYLES.length] ?? CHAR_STYLES[0] ?? SPELL_GATE_STYLE;
     case 'intent': {
-      const pal = TONE_PALETTE[p.tone];
-      return {
-        fill: isOdd ? pal.fillOdd : pal.fillEven,
-        accent: pal.accent,
-        ink: pal.tagInk,
-      };
+      const style = THOUGHT_PALETTE[colorId % THOUGHT_PALETTE.length] ?? SPELL_GATE_STYLE;
+      return style;
     }
     case 'phrase': {
-      const pal = TONE_PALETTE[p.tone];
-      return {
-        fill: isOdd ? pal.fillOdd : pal.fillEven,
-        accent: pal.accent,
-        ink: INK_PRIMARY,
-      };
+      const style = THOUGHT_PALETTE[colorId % THOUGHT_PALETTE.length] ?? SPELL_GATE_STYLE;
+      return { fill: style.fill, accent: style.accent, ink: INK_PRIMARY };
     }
-    case 'spell_gate':
-      return { fill: SPELL_FILL_ODD, accent: INK_MUTED, ink: INK_PRIMARY };
-    case 'char':
-      return {
-        fill: isOdd ? SPELL_FILL_ODD : SPELL_FILL_EVEN,
-        accent: INK_MUTED,
-        ink: INK_PRIMARY,
-      };
-    case 'spell_exit':
-      return { fill: SPELL_EXIT_FILL, accent: '#D8A24A', ink: SPELL_EXIT_INK };
     default: {
       const _exhaustive: never = p;
       return _exhaustive;
@@ -263,6 +319,7 @@ function drawSubtree(
   y0Norm: number,
   y1Norm: number,
   depth: number,
+  colorId: number,
   opts: RenderOptions,
   activeSet: ReadonlySet<string>,
   steerNormY: number,
@@ -288,7 +345,7 @@ function drawSubtree(
       : Math.min(1, Math.max(0, (nowMs - node.bornAt) / FADE_IN_MS));
 
   if (!isRoot && boxW > 1) {
-    const { fill, accent, ink } = fillForNode(node, depth);
+    const { fill, accent, ink } = styleForColorId(node, colorId);
     const isTargeted =
       active &&
       y0Norm <= steerNormY &&
@@ -315,7 +372,8 @@ function drawSubtree(
       hPx >= 16 &&
       (node.payload.kind === 'intent' ||
         node.payload.kind === 'phrase' ||
-        node.payload.kind === 'spell_exit')
+        node.payload.kind === 'spell_exit' ||
+        node.payload.kind === 'complete')
     ) {
       ctx.fillStyle = accent;
       ctx.globalAlpha = fade * (isTargeted ? 0.95 : 0.55);
@@ -428,10 +486,32 @@ function drawSubtree(
         case 'spell_exit': {
           const fontSize = Math.round(Math.min(13, Math.max(10, hPx * 0.3)));
           ctx.font = `600 ${fontSize}px ${FONT_SANS}`;
-          ctx.fillStyle = SPELL_EXIT_INK;
+          ctx.fillStyle = SPELL_EXIT_STYLE.ink;
           ctx.textBaseline = 'middle';
           ctx.textAlign = 'left';
           ctx.fillText(stripW > 118 ? '✦ Back to Thoughts' : '✦ Thoughts', stripLeft, labelCenterY);
+          break;
+        }
+        case 'complete': {
+          const fontSize = Math.round(Math.min(18, Math.max(12, hPx * 0.12)));
+          const label =
+            stripW < 100
+              ? '✓ Done'
+              : stripW < 155
+                ? '✓ Complete'
+                : '✓ Response complete';
+          ctx.font = `600 ${fontSize}px ${FONT_SANS}`;
+          ctx.fillStyle = COMPLETE_STYLE.ink;
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          if (visH > 68 && stripW > 140) {
+            ctx.fillText(label, stripLeft, labelCenterY - 11);
+            ctx.font = `500 12px ${FONT_SANS}`;
+            ctx.fillStyle = INK_MUTED;
+            ctx.fillText('Steer down for A–Z', stripLeft, labelCenterY + 12);
+          } else {
+            ctx.fillText(label, stripLeft, labelCenterY);
+          }
           break;
         }
         case 'char': {
@@ -457,10 +537,23 @@ function drawSubtree(
 
   if (!showKids || !node.children) return;
 
-  for (const child of node.children) {
+  const childColorIds = assignSiblingColorIds(node.children, colorId);
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i];
+    if (!child) continue;
     const cy0 = y0Norm + child.lo * hNorm;
     const cy1 = y0Norm + child.hi * hNorm;
-    drawSubtree(ctx, child, cy0, cy1, depth + 1, opts, activeSet, steerNormY);
+    drawSubtree(
+      ctx,
+      child,
+      cy0,
+      cy1,
+      depth + 1,
+      childColorIds[i] ?? 0,
+      opts,
+      activeSet,
+      steerNormY,
+    );
   }
 }
 
@@ -489,7 +582,7 @@ export function renderFlightCanvas(
 
   const activeSet = new Set(state.activePathIds);
 
-  drawSubtree(ctx, state.root, state.rootY0, state.rootY1, 0, opts, activeSet, steerY);
+  drawSubtree(ctx, state.root, state.rootY0, state.rootY1, 0, ROOT_COLOR_ID, opts, activeSet, steerY);
 
   // Calm translucent veil left of the commit line so committed trail steps back visually
   const commitPx = Math.round(commitX * width);

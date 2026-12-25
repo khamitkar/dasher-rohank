@@ -87,6 +87,7 @@ export function composeTextFromNodes(nodes: readonly ThoughtNode[]): string {
     switch (p.kind) {
       case 'root':
       case 'intent':
+      case 'complete':
         insideSpellRun = false;
         justExitedSpell = false;
         break;
@@ -166,9 +167,9 @@ export function countWords(text: string): number {
 
 export function boxLeftEdge(height: number): number {
   if (height <= 0) return 1;
-  // Sub-linear concave curve gives phrase boxes 2-3x more reading width on phones
-  // while staying strictly monotonic so nested children always sit cleanly to the right.
-  const span = Math.pow(height, 0.55) * 1.12;
+  // Sub-linear concave curve gives phrase boxes wide reading room while keeping
+  // zoomed-out intents strictly right of the commit crosshair (e.g. h=0.425 -> x=0.378 > 0.28).
+  const span = Math.pow(height, 0.6) * 1.04;
   return 1 - Math.min(1.85, span);
 }
 
@@ -512,6 +513,7 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
     const dy = input.py - cy;
 
     let rate = 0;
+    let doneBrakeFactor = 1;
     if (dx > DEADZONE_X) {
       const norm = Math.min(1, (dx - DEADZONE_X) / Math.max(0.1, 1 - input.commitX - DEADZONE_X));
       const shaped = Math.pow(norm, 1.25);
@@ -543,6 +545,25 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
         );
         rate *= remaining * remaining;
       }
+
+      // Soft end-stop when steering into a completed response card so holding right
+      // never pushes blindly past the finish, while steering down into A-Z Spell stays smooth.
+      if (steerLeaf.node.payload.kind === 'complete') {
+        const doneH = Math.max(
+          steerLeaf.y1 - steerLeaf.y0,
+          centerLeaf.node.payload.kind === 'complete' ? centerLeaf.y1 - centerLeaf.y0 : 0,
+        );
+        const doneBrakeStart = 0.34;
+        const doneBrakeMax = 0.52;
+        if (doneH >= doneBrakeStart) {
+          const remaining = Math.max(
+            0,
+            (doneBrakeMax - doneH) / (doneBrakeMax - doneBrakeStart),
+          );
+          doneBrakeFactor = remaining * remaining;
+          rate *= doneBrakeFactor;
+        }
+      }
     }
 
     // Clamp zoom-out at the very start of the tree so the root never collapses into a dot
@@ -552,7 +573,10 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
       state.rootY1 = 1;
     }
 
-    const vPan = Math.abs(dy) > 0.015 ? dy * VERTICAL_PAN_RATE * Math.min(1.3, input.speedMultiplier) : 0;
+    const vPan =
+      Math.abs(dy) > 0.015
+        ? dy * VERTICAL_PAN_RATE * Math.min(1.3, input.speedMultiplier) * doneBrakeFactor
+        : 0;
 
     if (Math.abs(rate) > 1e-6) {
       const mult = Math.exp(rate * dt);

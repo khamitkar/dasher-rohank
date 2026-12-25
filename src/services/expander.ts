@@ -18,6 +18,11 @@ export interface ExpanderStatus {
   readonly lastError: string | null;
 }
 
+export interface ContinueExpansionResult {
+  readonly phrases: readonly RawPhraseSpec[];
+  readonly complete: boolean;
+}
+
 type StatusListener = (status: ExpanderStatus) => void;
 
 const MAX_CACHE_ENTRIES = 120;
@@ -30,7 +35,7 @@ function isLiveSource(source: ExpandSource): boolean {
 
 export class ThoughtExpander {
   private readonly rootCache = new Map<string, readonly RawIntentSpec[]>();
-  private readonly continueCache = new Map<string, readonly RawPhraseSpec[]>();
+  private readonly continueCache = new Map<string, ContinueExpansionResult>();
   private readonly pendingRequests = new Map<string, Promise<ExpandResponse>>();
   private readonly listeners = new Set<StatusListener>();
   private clientApiKey = '';
@@ -215,7 +220,7 @@ export class ThoughtExpander {
     intentTag: string,
     fallbackTone: ToneKey,
     partialWord?: string,
-  ): Promise<readonly RawPhraseSpec[]> {
+  ): Promise<ContinueExpansionResult> {
     const cleanPartial = partialWord?.trim();
     const cacheKey = `${context.trim().toLowerCase()}||${typed.trim().toLowerCase()}||${(cleanPartial ?? '').toLowerCase()}`;
     const cached = this.continueCache.get(cacheKey);
@@ -229,18 +234,31 @@ export class ThoughtExpander {
       ...(cleanPartial ? { partialWord: cleanPartial } : {}),
     });
 
+    if (res.mode === 'continue' && res.complete) {
+      const doneResult: ContinueExpansionResult = { phrases: [], complete: true };
+      if (isLiveSource(res.source)) {
+        if (this.continueCache.size >= MAX_CACHE_ENTRIES) {
+          const oldest = this.continueCache.keys().next().value;
+          if (oldest !== undefined) this.continueCache.delete(oldest);
+        }
+        this.continueCache.set(cacheKey, doneResult);
+      }
+      return doneResult;
+    }
+
     const hasLivePhrases = res.mode === 'continue' && res.phrases.length > 0;
     const phrases = hasLivePhrases
       ? res.phrases
       : buildFallbackContinuations(typed, fallbackTone);
+    const result: ContinueExpansionResult = { phrases, complete: false };
 
     if (isLiveSource(res.source) && hasLivePhrases) {
       if (this.continueCache.size >= MAX_CACHE_ENTRIES) {
         const oldest = this.continueCache.keys().next().value;
         if (oldest !== undefined) this.continueCache.delete(oldest);
       }
-      this.continueCache.set(cacheKey, phrases);
+      this.continueCache.set(cacheKey, result);
     }
-    return phrases;
+    return result;
   }
 }
