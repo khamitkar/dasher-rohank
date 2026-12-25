@@ -100,11 +100,13 @@ export interface ExpandRequest {
   readonly intentTag?: string;
 }
 
+export type ExpandSource = 'groq' | 'gemini' | 'fallback';
+
 export type ExpandResponse =
   | {
       readonly mode: 'root';
       readonly intents: readonly RawIntentSpec[];
-      readonly source: 'gemini' | 'fallback';
+      readonly source: ExpandSource;
       readonly model: string;
       readonly latencyMs: number;
       readonly error?: string;
@@ -112,7 +114,7 @@ export type ExpandResponse =
   | {
       readonly mode: 'continue';
       readonly phrases: readonly RawPhraseSpec[];
-      readonly source: 'gemini' | 'fallback';
+      readonly source: ExpandSource;
       readonly model: string;
       readonly latencyMs: number;
       readonly error?: string;

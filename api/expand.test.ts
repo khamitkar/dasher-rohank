@@ -3,6 +3,7 @@ import {
   handleExpandRequest,
   parseCompactContinue,
   parseCompactRoot,
+  resolveClientCredentials,
 } from './expand.ts';
 
 describe('api/expand handler', () => {
@@ -88,5 +89,35 @@ describe('api/expand handler', () => {
     expect(intents[1]?.tag).toBe('Hell yes');
     expect(intents[1]?.phrases).toHaveLength(2);
     expect(intents[1]?.phrases[0]?.next).toBeUndefined();
+  });
+
+  it('strips accidental angle brackets around compact continuation lines', () => {
+    const sample = [
+      '<agree|0.32|Sure, 7 works.>',
+      '<ask|0.24|Do you prefer sushi?>',
+    ].join('\n');
+
+    const phrases = parseCompactContinue(sample);
+    expect(phrases).toHaveLength(2);
+    expect(phrases[0]?.tone).toBe('agree');
+    expect(phrases[0]?.text).toBe('Sure, 7 works.');
+    expect(phrases[1]?.tone).toBe('ask');
+    expect(phrases[1]?.text).toBe('Do you prefer sushi?');
+  });
+
+  it('routes gsk_ keys to Groq, other client keys to Gemini, and defaults to server Groq + Gemini fallback', () => {
+    expect(resolveClientCredentials('gsk_user123', 'gsk_srv', 'AIza_srv')).toEqual({
+      groqKey: 'gsk_user123',
+    });
+    expect(resolveClientCredentials('AIza_user456', 'gsk_srv', 'AIza_srv')).toEqual({
+      geminiKey: 'AIza_user456',
+    });
+    expect(resolveClientCredentials(undefined, 'gsk_srv', 'AIza_srv')).toEqual({
+      groqKey: 'gsk_srv',
+      geminiKey: 'AIza_srv',
+    });
+    expect(resolveClientCredentials('  ', undefined, 'AIza_srv')).toEqual({
+      geminiKey: 'AIza_srv',
+    });
   });
 });

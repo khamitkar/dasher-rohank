@@ -503,8 +503,21 @@ export default function App() {
     resetWithIntents(contextText, presetId, presetId === 'custom');
   };
 
-  const isGeminiReady = status.source === 'gemini' || status.hasServerKey || Boolean(apiKeyDraft.trim());
-  const statusLabel = isGeminiReady ? 'Gemini 3' : 'Demo';
+  const isAiReady =
+    status.source === 'groq' ||
+    status.source === 'gemini' ||
+    status.hasServerKey ||
+    Boolean(apiKeyDraft.trim());
+  const statusLabel =
+    status.source === 'groq'
+      ? 'Groq'
+      : status.source === 'gemini'
+        ? 'Gemini 3'
+        : isAiReady
+          ? apiKeyDraft.trim().startsWith('AIza') || status.model.includes('gemini')
+            ? 'Gemini 3'
+            : 'Groq'
+          : 'Demo';
 
   return (
     <div className="app-shell">
@@ -533,9 +546,9 @@ export default function App() {
           onClick={() => setPopover(popover === 'settings' ? 'none' : 'settings')}
           title={status.lastError ?? 'Language model status'}
         >
-          <span className={`status-dot ${isGeminiReady ? 'is-live' : ''}`} />
+          <span className={`status-dot ${isAiReady ? 'is-live' : ''}`} />
           <span>{statusLabel}</span>
-          {status.latencyMs !== null && isGeminiReady ? (
+          {status.latencyMs !== null && isAiReady ? (
             <span className="status-latency">{status.latencyMs}ms</span>
           ) : null}
         </button>
@@ -774,7 +787,7 @@ export default function App() {
               className="range-slider"
             />
             <p className="help-note">
-              Capped to live Gemini speed (~{Math.round(status.emaLatencyMs)}ms) + next-3-month speedups.
+              Capped to live AI speed (~{Math.round(status.emaLatencyMs)}ms) + next-3-month speedups.
             </p>
           </div>
 
@@ -806,7 +819,7 @@ export default function App() {
           <div className="setting-group">
             <form onSubmit={handleSaveApiKey}>
               <label htmlFor="gemini-key-input" className="field-label">
-                Google AI Studio key {status.hasServerKey ? '(server connected)' : '(optional override)'}
+                API key {status.hasServerKey ? '(server connected)' : '(Groq or Gemini)'}
               </label>
               <input
                 id="gemini-key-input"
@@ -816,19 +829,27 @@ export default function App() {
                 onChange={(e) => setApiKeyDraft(e.target.value)}
                 placeholder={
                   status.hasServerKey
-                    ? 'Optional: paste your own AIza… key'
-                    : 'AIza… from aistudio.google.com/apikey'
+                    ? 'Optional: paste a Groq (gsk_…) or Gemini (AIza…) key'
+                    : 'gsk_… (Groq) or AIza… (Gemini)'
                 }
                 autoComplete="off"
               />
               <p className="help-note">
-                Stored only in your browser when set here. Get a free key at{' '}
+                Stored only in your browser when set here. Free keys from{' '}
+                <a
+                  href="https://console.groq.com/keys"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Groq
+                </a>{' '}
+                or{' '}
                 <a
                   href="https://aistudio.google.com/apikey"
                   target="_blank"
                   rel="noreferrer"
                 >
-                  aistudio.google.com/apikey
+                  Google AI Studio
                 </a>
                 .
               </p>

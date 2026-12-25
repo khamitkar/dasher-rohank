@@ -2,16 +2,24 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   ExpandRequest,
   ExpandResponse,
+  ExpandSource,
   RawIntentSpec,
   RawPhraseSpec,
   ToneKey,
 } from '../src/engine/types.ts';
 
-const MODEL_CHAIN = [
+const GROQ_MODEL_CHAIN = [
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+] as const;
+
+const GEMINI_MODEL_CHAIN = [
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-3-flash-preview',
 ] as const;
+
 const VALID_TONES: ReadonlySet<ToneKey> = new Set([
   'agree',
   'pivot',
@@ -20,6 +28,11 @@ const VALID_TONES: ReadonlySet<ToneKey> = new Set([
   'playful',
   'neutral',
 ]);
+
+export interface ExpandCredentials {
+  readonly groqKey?: string;
+  readonly geminiKey?: string;
+}
 
 function normalizeTone(value: string | undefined, fallback: ToneKey = 'neutral'): ToneKey {
   const clean = (value ?? '').trim().toLowerCase();
@@ -42,17 +55,52 @@ function cleanText(value: unknown, maxLen: number): string {
   return value.replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
+function cleanPipeLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^[-*•\d.)]+\s*/, '')
+    .replace(/^<+|>+$/g, '')
+    .trim();
+}
+
 /**
- * Parses ultra-compact plain-text lines (avoids Gemini 3.x JSON-mode latency spikes
+ * Resolves explicit user-supplied API key vs server environment keys.
+ * - gsk_... client key -> routes exclusively to Groq (never silently masked by server key)
+ * - any other non-empty client key -> routes exclusively to Gemini
+ * - no client key -> server Groq primary with server Gemini automatic fallback
+ */
+export function resolveClientCredentials(
+  clientKey: string | undefined,
+  serverGroq: string | undefined,
+  serverGemini: string | undefined,
+): ExpandCredentials {
+  const trimmedClient = clientKey?.trim();
+  if (trimmedClient) {
+    if (trimmedClient.startsWith('gsk_')) {
+      return { groqKey: trimmedClient };
+    }
+    return { geminiKey: trimmedClient };
+  }
+
+  const groq = serverGroq?.trim();
+  const gemini = serverGemini?.trim();
+  return {
+    ...(groq ? { groqKey: groq } : {}),
+    ...(gemini ? { geminiKey: gemini } : {}),
+  };
+}
+
+/**
+ * Parses ultra-compact plain-text lines (avoids JSON-mode latency spikes
  * and cuts output tokens by ~65%):
  *   I|tag|tone|weight
  *   P|weight|opening phrase
- *   N|weight|follow-up phrase
+ *   N|weight|follow-up phrase (optional)
  */
 export function parseCompactRoot(raw: string): RawIntentSpec[] {
   const lines = raw
     .split(/\r?\n/)
-    .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
+    .map((l) => l.trim().replace(/^[-*•]\s*/, '').replace(/^<+|>+$/g, '').trim())
     .filter((l) => l.length > 0 && !l.startsWith('```'));
 
   interface MutablePhrase {
@@ -134,7 +182,7 @@ export function parseCompactRoot(raw: string): RawIntentSpec[] {
 export function parseCompactContinue(raw: string): RawPhraseSpec[] {
   const lines = raw
     .split(/\r?\n/)
-    .map((l) => l.trim().replace(/^[-*•\d.)]+\s*/, ''))
+    .map(cleanPipeLine)
     .filter((l) => l.length > 0 && !l.startsWith('```'));
 
   const out: RawPhraseSpec[] = [];
@@ -176,27 +224,33 @@ function buildPrompt(req: ExpandRequest): string {
         : 'Starting a fresh message or thought with no prompt.';
 
     return [
-      'You power Thought-Space Dasher, a continuous zooming text-entry tool.',
-      'Write like a sharp, real human texting: natural contractions, punchy phrasing, specific details, zero chatbot clichés.',
+      'Generate Thought-Space Dasher reply branches like a sharp, real human texting (natural contractions, punchy 2-6 word phrases, zero clichés).',
+      'Output ONLY pipe-separated lines following this exact pattern (example for "Coffee later?"):',
+      'I|Count me in|agree|0.34',
+      'P|0.55|Yeah, grab me an iced latte.',
+      'P|0.45|Down — what time works?',
+      'I|Too busy|decline|0.24',
+      'P|0.60|Rain check, swamped today.',
+      'P|0.40|Maybe tomorrow afternoon?',
+      '',
+      'Now output EXACTLY 5 contrasting intents (most likely first, 1-2 word topic-specific labels, tone in agree/pivot/ask/decline/playful, decimal weights) with EXACTLY 3 punchy P lines (2-6 words each) under each I line.',
       scenario,
-      'Output ONLY plain pipe-separated lines (no markdown, no explanation, no blank lines):',
-      'I|<1-2 word intent>|<agree|pivot|ask|decline|playful>|<weight 0.08-0.40>',
-      'P|<weight 0.20-0.50>|<short opening reply 2-6 words>',
-      'Rules: Exactly 5 contrasting intents (most likely first), tailored directly to the message. Under each I line, output exactly 3 P lines with natural capitalization and punctuation.',
     ].join('\n');
   }
 
   const intentHint = req.intentTag ? `Direction: ${req.intentTag}.` : '';
   return [
-    'You power Thought-Space Dasher, a continuous zooming text-entry tool.',
-    'Write like a sharp, real human: natural contractions, crisp phrasing, zero AI clichés.',
+    'Predict 5 distinct, natural NEXT reply chunks (2-7 words) continuing directly after the written text without repeating it.',
+    'Output ONLY 5 lines in this exact format (tone|weight|next chunk, tone in agree/pivot/ask/decline/playful):',
+    'agree|0.34|sounds great to me.',
+    'ask|0.24|what time should we meet?',
+    '',
     ctx.length > 0 ? `Replying to: "${ctx}"` : 'Free-form writing.',
     `Already written: "${typed}"`,
     intentHint,
-    'Predict 5 distinct, natural NEXT chunks (2-7 words) continuing directly after the written text without repeating it.',
-    'Output EXACTLY 5 plain lines (no markdown, no intro):',
-    '<agree|pivot|ask|decline|playful>|<weight 0.08-0.40>|<next chunk>',
-  ].join('\n');
+  ]
+    .filter((line, idx, arr) => line.length > 0 || idx === 4 || arr[idx - 1] !== '')
+    .join('\n');
 }
 
 function localFallbackPhrases(typed: string): RawPhraseSpec[] {
@@ -246,13 +300,73 @@ function fallbackResponse(
   };
 }
 
+type ProviderCallResult =
+  | { ok: true; text: string }
+  | { ok: false; error: string; retryable: boolean };
+
+async function callGroqModel(
+  model: string,
+  apiKey: string,
+  prompt: string,
+  maxOutputTokens: number,
+  timeoutMs: number,
+): Promise<ProviderCallResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  const reasoningParams = model.startsWith('qwen/')
+    ? { reasoning_effort: 'none' }
+    : { reasoning_effort: 'low', include_reasoning: false };
+
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.7,
+        max_completion_tokens: maxOutputTokens,
+        ...reasoningParams,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        error: `Groq ${model} HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
+        retryable: res.status === 429 || res.status >= 500 || res.status === 404,
+      };
+    }
+
+    const payload = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawText = payload.choices?.[0]?.message?.content?.trim();
+    if (!rawText) {
+      return { ok: false, error: `Empty response from Groq ${model}`, retryable: true };
+    }
+    return { ok: true, text: rawText };
+  } catch (err) {
+    clearTimeout(timeout);
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return { ok: false, error: `Groq ${model}: ${msg}`, retryable: true };
+  }
+}
+
 async function callGeminiModel(
   model: string,
   apiKey: string,
   prompt: string,
   maxOutputTokens: number,
   timeoutMs: number,
-): Promise<{ ok: true; text: string } | { ok: false; error: string; retryable: boolean }> {
+): Promise<ProviderCallResult> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -303,9 +417,17 @@ async function callGeminiModel(
   }
 }
 
+interface ProviderAttempt {
+  readonly provider: Exclude<ExpandSource, 'fallback'>;
+  readonly model: string;
+  readonly apiKey: string;
+  readonly maxOutputTokens: number;
+  readonly timeoutMs: number;
+}
+
 export async function handleExpandRequest(
   rawBody: unknown,
-  apiKey: string | undefined,
+  apiKeyOrCreds: string | ExpandCredentials | undefined,
   modelOverride?: string,
 ): Promise<ExpandResponse> {
   const startedAt = Date.now();
@@ -321,46 +443,88 @@ export async function handleExpandRequest(
       : {}),
   };
 
-  const trimmedKey = apiKey?.trim();
-  if (!trimmedKey) {
+  const creds: ExpandCredentials =
+    typeof apiKeyOrCreds === 'string'
+      ? apiKeyOrCreds.trim().startsWith('gsk_')
+        ? { groqKey: apiKeyOrCreds.trim() }
+        : { geminiKey: apiKeyOrCreds.trim() }
+      : apiKeyOrCreds ?? {};
+
+  const groqKey = creds.groqKey?.trim();
+  const geminiKey = creds.geminiKey?.trim();
+
+  if (!groqKey && !geminiKey) {
     return fallbackResponse(req, startedAt);
   }
 
-  const envModel = process.env.GEMINI_MODEL?.trim();
-  const models: string[] = modelOverride?.trim()
-    ? [modelOverride.trim()]
-    : envModel
-      ? [envModel, ...MODEL_CHAIN.filter((m) => m !== envModel)]
-      : [...MODEL_CHAIN];
+  const attempts: ProviderAttempt[] = [];
+  if (groqKey) {
+    const envGroqModel = process.env.GROQ_MODEL?.trim();
+    const groqModels = modelOverride?.trim()
+      ? [modelOverride.trim()]
+      : envGroqModel
+        ? [envGroqModel, ...GROQ_MODEL_CHAIN.filter((m) => m !== envGroqModel)]
+        : [...GROQ_MODEL_CHAIN];
+    for (const model of groqModels) {
+      attempts.push({
+        provider: 'groq',
+        model,
+        apiKey: groqKey,
+        maxOutputTokens: req.mode === 'root' ? 340 : 180,
+        timeoutMs: req.mode === 'root' ? 3500 : 1800,
+      });
+    }
+  }
+
+  if (geminiKey && (!modelOverride?.trim() || !groqKey)) {
+    const envGeminiModel = process.env.GEMINI_MODEL?.trim();
+    const geminiModels = modelOverride?.trim()
+      ? [modelOverride.trim()]
+      : envGeminiModel
+        ? [envGeminiModel, ...GEMINI_MODEL_CHAIN.filter((m) => m !== envGeminiModel)]
+        : [...GEMINI_MODEL_CHAIN];
+    for (const model of geminiModels) {
+      attempts.push({
+        provider: 'gemini',
+        model,
+        apiKey: geminiKey,
+        maxOutputTokens: req.mode === 'root' ? 300 : 180,
+        timeoutMs: req.mode === 'root' ? 3800 : 2400,
+      });
+    }
+  }
 
   const prompt = buildPrompt(req);
-  const maxOutputTokens = req.mode === 'root' ? 300 : 180;
-  const timeoutMs = req.mode === 'root' ? 3800 : 2400;
-  let lastError = 'Gemini unavailable';
+  let lastError = 'Language model unavailable';
 
-  for (const model of models) {
-    const attempt = await callGeminiModel(model, trimmedKey, prompt, maxOutputTokens, timeoutMs);
-    if (!attempt.ok) {
-      lastError = attempt.error;
-      if (!attempt.retryable) break;
+  for (const step of attempts) {
+    const callStarted = Date.now();
+    const result =
+      step.provider === 'groq'
+        ? await callGroqModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs)
+        : await callGeminiModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs);
+
+    if (!result.ok) {
+      lastError = result.error;
+      if (!result.retryable) break;
       continue;
     }
 
-    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const latencyMs = Math.max(1, Date.now() - callStarted);
     if (req.mode === 'root') {
-      const intents = parseCompactRoot(attempt.text);
+      const intents = parseCompactRoot(result.text);
       if (intents.length > 0) {
-        return { mode: 'root', intents, source: 'gemini', model, latencyMs };
+        return { mode: 'root', intents, source: step.provider, model: step.model, latencyMs };
       }
-      lastError = `Unparseable root output from ${model}`;
+      lastError = `Unparseable root output from ${step.provider} ${step.model}`;
       continue;
     }
 
-    const phrases = parseCompactContinue(attempt.text);
+    const phrases = parseCompactContinue(result.text);
     if (phrases.length > 0) {
-      return { mode: 'continue', phrases, source: 'gemini', model, latencyMs };
+      return { mode: 'continue', phrases, source: step.provider, model: step.model, latencyMs };
     }
-    lastError = `Unparseable continuation output from ${model}`;
+    lastError = `Unparseable continuation output from ${step.provider} ${step.model}`;
   }
 
   return fallbackResponse(req, startedAt, lastError);
@@ -408,11 +572,17 @@ export default async function handler(
     return;
   }
 
+  const serverGroq = process.env.GROQ_API_KEY?.trim();
+  const serverGemini = process.env.GEMINI_API_KEY?.trim();
+
   if (req.method === 'GET') {
-    const hasServerKey = Boolean(process.env.GEMINI_API_KEY?.trim());
-    const model = process.env.GEMINI_MODEL?.trim() || MODEL_CHAIN[0];
+    const hasServerKey = Boolean(serverGroq || serverGemini);
+    const provider: ExpandSource = serverGroq ? 'groq' : serverGemini ? 'gemini' : 'fallback';
+    const model = serverGroq
+      ? process.env.GROQ_MODEL?.trim() || GROQ_MODEL_CHAIN[0]
+      : process.env.GEMINI_MODEL?.trim() || GEMINI_MODEL_CHAIN[0];
     res.statusCode = 200;
-    res.end(JSON.stringify({ ok: true, hasServerKey, model }));
+    res.end(JSON.stringify({ ok: true, hasServerKey, provider, model }));
     return;
   }
 
@@ -422,12 +592,12 @@ export default async function handler(
     return;
   }
 
-  const headerKey = req.headers['x-gemini-key'];
-  const clientKey = typeof headerKey === 'string' ? headerKey : undefined;
-  const apiKey = clientKey?.trim() || process.env.GEMINI_API_KEY?.trim();
+  const rawHeader = req.headers['x-api-key'] ?? req.headers['x-gemini-key'];
+  const clientKey = typeof rawHeader === 'string' ? rawHeader : undefined;
+  const creds = resolveClientCredentials(clientKey, serverGroq, serverGemini);
 
   const body = await readJsonBody(req);
-  const result = await handleExpandRequest(body, apiKey);
+  const result = await handleExpandRequest(body, creds);
 
   res.statusCode = 200;
   res.end(JSON.stringify(result));

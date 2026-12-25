@@ -2,13 +2,14 @@ import { buildFallbackContinuations } from '../engine/presets';
 import type {
   ExpandRequest,
   ExpandResponse,
+  ExpandSource,
   RawIntentSpec,
   RawPhraseSpec,
   ToneKey,
 } from '../engine/types';
 
 export interface ExpanderStatus {
-  readonly source: 'gemini' | 'fallback';
+  readonly source: ExpandSource;
   readonly model: string;
   readonly latencyMs: number | null;
   readonly emaLatencyMs: number;
@@ -20,6 +21,8 @@ export interface ExpanderStatus {
 type StatusListener = (status: ExpanderStatus) => void;
 
 const MAX_CACHE_ENTRIES = 120;
+const STORAGE_KEY = 'dasher_api_key';
+const LEGACY_STORAGE_KEY = 'dasher_gemini_key';
 
 export class ThoughtExpander {
   private readonly rootCache = new Map<string, readonly RawIntentSpec[]>();
@@ -31,7 +34,7 @@ export class ThoughtExpander {
     source: 'fallback',
     model: 'local-demo',
     latencyMs: null,
-    emaLatencyMs: 660,
+    emaLatencyMs: 320,
     hasServerKey: false,
     inFlight: 0,
     lastError: null,
@@ -39,7 +42,9 @@ export class ThoughtExpander {
 
   constructor() {
     try {
-      const saved = window.localStorage.getItem('dasher_gemini_key');
+      const saved =
+        window.localStorage.getItem(STORAGE_KEY) ||
+        window.localStorage.getItem(LEGACY_STORAGE_KEY);
       if (saved) this.clientApiKey = saved;
     } catch {
       // Ignore storage access errors in private browsing
@@ -71,9 +76,10 @@ export class ThoughtExpander {
     this.continueCache.clear();
     try {
       if (this.clientApiKey) {
-        window.localStorage.setItem('dasher_gemini_key', this.clientApiKey);
+        window.localStorage.setItem(STORAGE_KEY, this.clientApiKey);
       } else {
-        window.localStorage.removeItem('dasher_gemini_key');
+        window.localStorage.removeItem(STORAGE_KEY);
+        window.localStorage.removeItem(LEGACY_STORAGE_KEY);
       }
     } catch {
       // Ignore storage errors
@@ -84,12 +90,21 @@ export class ThoughtExpander {
     try {
       const res = await fetch('/api/expand', { method: 'GET' });
       if (!res.ok) return;
-      const data = (await res.json()) as { hasServerKey?: boolean; model?: string };
+      const data = (await res.json()) as {
+        hasServerKey?: boolean;
+        provider?: ExpandSource;
+        model?: string;
+      };
       const hasServerKey = Boolean(data.hasServerKey);
+      const nextSource: ExpandSource = this.clientApiKey
+        ? this.clientApiKey.startsWith('gsk_')
+          ? 'groq'
+          : 'gemini'
+        : data.provider ?? (hasServerKey ? 'groq' : 'fallback');
       this.emit({
         hasServerKey,
         ...(hasServerKey || this.clientApiKey
-          ? { source: 'gemini', model: data.model ?? 'gemini-3.1-flash-lite' }
+          ? { source: nextSource, model: data.model ?? 'qwen/qwen3.8-27b' }
           : {}),
       });
     } catch {
@@ -106,7 +121,7 @@ export class ThoughtExpander {
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.clientApiKey) {
-      headers['x-gemini-key'] = this.clientApiKey;
+      headers['x-api-key'] = this.clientApiKey;
     }
 
     const promise = fetch('/api/expand', {
@@ -119,9 +134,10 @@ export class ThoughtExpander {
         return (await res.json()) as ExpandResponse;
       })
       .then((data) => {
+        const isLive = data.source === 'groq' || data.source === 'gemini';
         const clampedSample = Math.min(data.latencyMs, Math.round(this.status.emaLatencyMs * 1.75));
         const nextEma =
-          data.source === 'gemini' && req.mode === 'continue' && data.latencyMs > 50
+          isLive && req.mode === 'continue' && data.latencyMs > 30
             ? Math.round(this.status.emaLatencyMs * 0.78 + clampedSample * 0.22)
             : this.status.emaLatencyMs;
         this.emit({
@@ -175,7 +191,7 @@ export class ThoughtExpander {
 
     const res = await this.postExpand({ mode: 'root', context, typed: '' });
     if (res.mode === 'root' && res.intents.length > 0) {
-      if (res.source === 'gemini') {
+      if (res.source === 'groq' || res.source === 'gemini') {
         if (this.rootCache.size >= MAX_CACHE_ENTRIES) {
           const oldest = this.rootCache.keys().next().value;
           if (oldest !== undefined) this.rootCache.delete(oldest);
@@ -209,7 +225,7 @@ export class ThoughtExpander {
       ? res.phrases
       : buildFallbackContinuations(typed, fallbackTone);
 
-    if (res.source === 'gemini' && hasLivePhrases) {
+    if ((res.source === 'groq' || res.source === 'gemini') && hasLivePhrases) {
       if (this.continueCache.size >= MAX_CACHE_ENTRIES) {
         const oldest = this.continueCache.keys().next().value;
         if (oldest !== undefined) this.continueCache.delete(oldest);

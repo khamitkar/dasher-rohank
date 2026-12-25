@@ -387,13 +387,17 @@ describe('flight engine invariants', () => {
   });
 
   it('caps max zoom speed to live generation latency plus next-3-month improvement headroom', () => {
-    // At live 660ms Flash-Lite speed: 1.0x cruises ~1.39 nats/s, 1.5x stays inside 3-month cap
+    // At live 250ms Groq LPU speed: 1.0x stays at ergonomic cruise cap (~1.85/s), 1.5x <= HARD_MAX_ZOOM_RATE
+    const cruise250 = computeLatencyCappedMaxRate(250, 1.0);
+    const max250 = computeLatencyCappedMaxRate(250, 1.5);
+    expect(cruise250).toBeCloseTo(1.85, 2);
+    expect(max250).toBeGreaterThan(cruise250);
+    expect(max250).toBeLessThanOrEqual(HARD_MAX_ZOOM_RATE);
+
+    // At live 660ms Gemini Flash-Lite speed: 1.0x cruises ~1.39 nats/s
     const cruise660 = computeLatencyCappedMaxRate(660, 1.0);
-    const max660 = computeLatencyCappedMaxRate(660, 1.5);
     expect(cruise660).toBeGreaterThan(1.3);
     expect(cruise660).toBeLessThan(1.45);
-    expect(max660).toBeGreaterThan(cruise660);
-    expect(max660).toBeLessThanOrEqual(HARD_MAX_ZOOM_RATE);
 
     // At 900ms: adapts smoothly (~1.02 nats/s at 1.0x)
     const cruise900 = computeLatencyCappedMaxRate(900, 1.0);
@@ -406,7 +410,7 @@ describe('flight engine invariants', () => {
     expect(slowMax).toBeGreaterThanOrEqual(MIN_ZOOM_RATE_CAP);
 
     // Extreme inputs stay safely bounded
-    expect(computeLatencyCappedMaxRate(300, 5.0)).toBeLessThanOrEqual(HARD_MAX_ZOOM_RATE);
+    expect(computeLatencyCappedMaxRate(100, 5.0)).toBeLessThanOrEqual(HARD_MAX_ZOOM_RATE);
     expect(computeLatencyCappedMaxRate(5000, 0.2)).toBeGreaterThanOrEqual(MIN_ZOOM_RATE_CAP);
   });
 

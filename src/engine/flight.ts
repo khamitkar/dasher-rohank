@@ -12,15 +12,16 @@ import type {
 
 // Generation-paced speed physics:
 // - Typical #1 phrase occupies ~34% height -> ln(1 / 0.34) ≈ 1.08 nats per generation step.
-// - Live Gemini 3.1 Flash-Lite continuations measure ~530–750 ms today (656 ms mean, Dec 2026).
-// - Next-3-month (Q1 2027) model & serving latency gains (~35% faster -> ~450–480 ms) set the hard ceiling.
+// - Live Groq Qwen3.8-27B continuations measure ~170–320 ms (Dec 2026); Gemini fallback ~650 ms.
+// - Ergonomic 1.0x cruise cap keeps text comfortably readable even at ultra-low latency,
+//   while automatic throttling slows down smoothly if falling back to a slower model.
 export const NATS_PER_LEVEL = 1.08;
-export const DEFAULT_GEN_LATENCY_MS = 660;
+export const DEFAULT_GEN_LATENCY_MS = 320;
 export const THREE_MONTH_IMPROVEMENT_FACTOR = 0.65;
-export const MIN_EFFECTIVE_LATENCY_MS = 450;
-export const HARD_MAX_ZOOM_RATE = 2.25; // nats/sec absolute cap (~480ms/level: live generation + 3-month headroom)
+export const MIN_EFFECTIVE_LATENCY_MS = 220;
+export const HARD_MAX_ZOOM_RATE = 2.85; // nats/sec ergonomic ceiling (~380ms/level max)
 export const MIN_ZOOM_RATE_CAP = 0.48;
-export const MAX_ZOOM_RATE = 1.39; // default 1.0x cruise rate matched to ~660ms live generation pace
+export const MAX_ZOOM_RATE = 1.85; // ergonomic 1.0x cruise cap for ultra-fast LPU generation
 
 export const REVERSE_MULTIPLIER = 1.35;
 export const STEER_GAIN = 1.75;
@@ -49,12 +50,12 @@ export function computeLatencyCappedMaxRate(
   speedMultiplier = 1.0,
 ): number {
   const safeLatency = Number.isFinite(observedLatencyMs)
-    ? Math.max(400, Math.min(4000, observedLatencyMs))
+    ? Math.max(180, Math.min(4000, observedLatencyMs))
     : DEFAULT_GEN_LATENCY_MS;
 
-  // Base 1.0x cruise rate sits at 85% of observed generation pace so prefetches stay ahead of the crosshair
+  // Base 1.0x cruise rate sits at 85% of observed generation pace (capped at ergonomic MAX_ZOOM_RATE)
   const currentGenRate = NATS_PER_LEVEL / (safeLatency / 1000);
-  const sustainableBase = currentGenRate * 0.85;
+  const sustainableBase = Math.min(MAX_ZOOM_RATE, currentGenRate * 0.85);
 
   // Ceiling = observed generation speed + ~35% expected next-3-month latency improvement
   const futureHeadroomSec =
