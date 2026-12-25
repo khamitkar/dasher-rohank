@@ -35,7 +35,6 @@ const REROOT_BOTTOM_MARGIN = 1.35;
 const UNROOT_TOP_MARGIN = 0.03;
 const UNROOT_BOTTOM_MARGIN = 0.97;
 const SPELL_AUTO_EXPAND_HEIGHT = 0.04;
-const PREFETCH_HEIGHT_THRESHOLD = 0.045; // prefetch 2 levels ahead (~2.4s runway before commit)
 const LEAF_BRAKE_START_H = 0.48; // smoothly ease forward zoom when approaching an unexpanded AI leaf
 const LEAF_BRAKE_MAX_H = 0.68; // hard horizon cap so newly arrived children ALWAYS appear visible & uncommitted
 
@@ -317,46 +316,27 @@ function lastCharacterOf(text: string): string {
   return text[text.length - 1] ?? ' ';
 }
 
-interface ScoredPrefetch {
-  readonly node: ThoughtNode;
-  readonly candidate: PrefetchCandidate;
-  readonly distFromCenter: number;
-}
-
-const PREFETCH_MAX_CENTER_DIST = 0.30;
+const CENTER_PREFETCH_MIN_H = 0.12;
+const STEER_PREFETCH_MIN_H = 0.16;
 const MAX_CONCURRENT_PREFETCH = 2;
 
-interface ExpansionScan {
-  readonly scored: ScoredPrefetch[];
-  pendingCount: number;
-}
-
 /**
- * Walks visible nodes to:
- * 1) auto-expand local Spell A-Z character boxes synchronously (0ms)
- * 2) discover semantic phrase / spell_exit leaves approaching the center corridor for async Gemini prefetch
+ * Walks visible nodes to auto-expand local Spell A-Z character boxes synchronously (0ms)
+ * and count how many async semantic leaves are currently pending. Zero API calls.
  */
-function discoverExpansions(
+function expandLocalSpellNodes(
   node: ThoughtNode,
   y0: number,
   y1: number,
   prefixNodes: ThoughtNode[],
-  activeTone: ToneKey,
-  activeIntent: string,
   nowMs: number,
-  scan: ExpansionScan,
   depth: number,
-): void {
-  if (depth > 8 || y1 < -0.25 || y0 > 1.25) return;
+): number {
+  if (depth > 8 || y1 < -0.25 || y0 > 1.25) return 0;
   const h = y1 - y0;
-  if (h < 0.012) return;
+  if (h < 0.012) return 0;
 
   const p = node.payload;
-  const nextTone: ToneKey =
-    p.kind === 'intent' || p.kind === 'phrase' ? p.tone : activeTone;
-  const nextIntent = p.kind === 'intent' ? p.tag : activeIntent;
-
-  // Auto-expand Spell A-Z escape room locally with 0ms latency
   if (node.children === null && h >= SPELL_AUTO_EXPAND_HEIGHT) {
     if (p.kind === 'spell_gate') {
       const textSoFar = composeTextFromNodes(prefixNodes);
@@ -368,52 +348,91 @@ function discoverExpansions(
     }
   }
 
-  if (node.children === null && node.expandState === 'pending') {
-    scan.pendingCount += 1;
-  }
-
-  // Flag semantic leaves approaching the center corridor for prioritized async Gemini prefetch
-  const midY = (y0 + y1) * 0.5;
-  const distFromCenter = Math.abs(midY - 0.5);
-  if (
-    node.children === null &&
-    node.expandState === 'idle' &&
-    h >= PREFETCH_HEIGHT_THRESHOLD &&
-    (distFromCenter <= PREFETCH_MAX_CENTER_DIST || (y0 <= 0.5 && y1 >= 0.5)) &&
-    (p.kind === 'phrase' || p.kind === 'spell_exit')
-  ) {
-    const fullText = composeTextFromNodes([...prefixNodes, node]);
-    scan.scored.push({
-      node,
-      distFromCenter: y0 <= 0.5 && y1 >= 0.5 ? 0 : distFromCenter,
-      candidate: {
-        nodeId: node.id,
-        fullText,
-        intentTag: nextIntent,
-        tone: nextTone,
-        mode: 'continue',
-      },
-    });
-  }
-
-  if (!node.children) return;
+  let pendingCount = node.children === null && node.expandState === 'pending' && isAsyncSemanticLeaf(node) ? 1 : 0;
+  if (!node.children) return pendingCount;
 
   const nextPrefix = [...prefixNodes, node];
   for (const child of node.children) {
     const cy0 = y0 + child.lo * h;
     const cy1 = y0 + child.hi * h;
-    discoverExpansions(
-      child,
-      cy0,
-      cy1,
-      nextPrefix,
-      nextTone,
-      nextIntent,
-      nowMs,
-      scan,
-      depth + 1,
-    );
+    pendingCount += expandLocalSpellNodes(child, cy0, cy1, nextPrefix, nowMs, depth + 1);
   }
+  return pendingCount;
+}
+
+interface TrajectoryTarget {
+  readonly node: ThoughtNode;
+  readonly y0: number;
+  readonly y1: number;
+  readonly fullText: string;
+  readonly intentTag: string;
+  readonly tone: ToneKey;
+}
+
+/**
+ * Walks straight down targetY from state.root to the deepest node spanning targetY (O(depth)).
+ * Computes the complete accumulated text (including all re-rooted ancestors) and active tone/intent.
+ */
+function findDeepestWithPrefixAlongY(
+  root: ThoughtNode,
+  rootY0: number,
+  rootY1: number,
+  ancestorNodes: readonly ThoughtNode[],
+  baseTone: ToneKey,
+  baseIntent: string,
+  targetY: number,
+): TrajectoryTarget {
+  let curr = root;
+  let y0 = rootY0;
+  let y1 = rootY1;
+  let tone = baseTone;
+  let intent = baseIntent;
+  const pathNodes: ThoughtNode[] = [...ancestorNodes, curr];
+
+  if (curr.payload.kind === 'intent') {
+    tone = curr.payload.tone;
+    intent = curr.payload.tag;
+  } else if (curr.payload.kind === 'phrase') {
+    tone = curr.payload.tone;
+  }
+
+  while (curr.children && curr.children.length > 0) {
+    const span = y1 - y0;
+    let matched: ThoughtNode | null = null;
+    let my0 = y0;
+    let my1 = y1;
+
+    for (const child of curr.children) {
+      const cy0 = y0 + child.lo * span;
+      const cy1 = y0 + child.hi * span;
+      if (cy0 <= targetY && targetY <= cy1) {
+        matched = child;
+        my0 = cy0;
+        my1 = cy1;
+        break;
+      }
+    }
+    if (!matched) break;
+    curr = matched;
+    y0 = my0;
+    y1 = my1;
+    pathNodes.push(curr);
+    if (curr.payload.kind === 'intent') {
+      tone = curr.payload.tone;
+      intent = curr.payload.tag;
+    } else if (curr.payload.kind === 'phrase') {
+      tone = curr.payload.tone;
+    }
+  }
+
+  return {
+    node: curr,
+    y0,
+    y1,
+    fullText: composeTextFromNodes(pathNodes),
+    intentTag: intent,
+    tone,
+  };
 }
 
 export function stepFlight(state: EngineState, input: PointerInput): StepResult {
@@ -525,7 +544,6 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
     state.stats = { ...state.stats, committedWords: words };
   }
 
-  const scan: ExpansionScan = { scored: [], pendingCount: 0 };
   const ancestorNodes = state.ancestors.map((a) => a.node);
   let baseTone: ToneKey = 'neutral';
   let baseIntent = '';
@@ -538,26 +556,72 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
     }
   }
 
-  discoverExpansions(
+  const pendingCount = expandLocalSpellNodes(
+    state.root,
+    state.rootY0,
+    state.rootY1,
+    ancestorNodes,
+    input.nowMs,
+    0,
+  );
+
+  const prefetchCandidates: PrefetchCandidate[] = [];
+  const centerTarget = findDeepestWithPrefixAlongY(
     state.root,
     state.rootY0,
     state.rootY1,
     ancestorNodes,
     baseTone,
     baseIntent,
-    input.nowMs,
-    scan,
-    0,
+    cy,
   );
+  const centerH = centerTarget.y1 - centerTarget.y0;
+  if (
+    isAsyncSemanticLeaf(centerTarget.node) &&
+    centerTarget.node.expandState === 'idle' &&
+    centerH >= CENTER_PREFETCH_MIN_H &&
+    (input.active || state.ancestors.length === 0 || centerH >= 0.36)
+  ) {
+    centerTarget.node.expandState = 'pending';
+    prefetchCandidates.push({
+      nodeId: centerTarget.node.id,
+      fullText: centerTarget.fullText,
+      intentTag: centerTarget.intentTag,
+      tone: centerTarget.tone,
+      mode: 'continue',
+    });
+  }
 
-  scan.scored.sort((a, b) => a.distFromCenter - b.distFromCenter);
-  const prefetchCandidates: PrefetchCandidate[] = [];
-  let slotsRemaining = Math.max(0, MAX_CONCURRENT_PREFETCH - scan.pendingCount);
-  for (const entry of scan.scored) {
-    if (slotsRemaining <= 0 && entry.distFromCenter > 0) break;
-    entry.node.expandState = 'pending';
-    prefetchCandidates.push(entry.candidate);
-    if (slotsRemaining > 0) slotsRemaining -= 1;
+  if (
+    input.active &&
+    input.px - input.commitX > DEADZONE_X &&
+    pendingCount + prefetchCandidates.length < MAX_CONCURRENT_PREFETCH
+  ) {
+    const steerTarget = findDeepestWithPrefixAlongY(
+      state.root,
+      state.rootY0,
+      state.rootY1,
+      ancestorNodes,
+      baseTone,
+      baseIntent,
+      input.py,
+    );
+    const steerH = steerTarget.y1 - steerTarget.y0;
+    if (
+      steerTarget.node.id !== centerTarget.node.id &&
+      isAsyncSemanticLeaf(steerTarget.node) &&
+      steerTarget.node.expandState === 'idle' &&
+      steerH >= STEER_PREFETCH_MIN_H
+    ) {
+      steerTarget.node.expandState = 'pending';
+      prefetchCandidates.push({
+        nodeId: steerTarget.node.id,
+        fullText: steerTarget.fullText,
+        intentTag: steerTarget.intentTag,
+        tone: steerTarget.tone,
+        mode: 'continue',
+      });
+    }
   }
 
   return { committedChanged, waitingOnHorizon, prefetchCandidates };

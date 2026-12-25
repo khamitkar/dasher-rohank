@@ -485,11 +485,70 @@ describe('flight engine invariants', () => {
       nowMs: 16,
     });
 
-    expect(firstFrame.prefetchCandidates.length).toBeGreaterThan(0);
-    expect(
-      firstFrame.prefetchCandidates.some((c) =>
-        c.fullText.includes('Absolutely not, clowns are creepy.'),
-      ),
-    ).toBe(true);
+    expect(firstFrame.prefetchCandidates).toHaveLength(1);
+    expect(firstFrame.prefetchCandidates[0]?.intentTag).toBe('Hard pass');
+    expect(firstFrame.prefetchCandidates[0]?.fullText).toBe('Hard pass on that.');
+  });
+
+  it('keeps 6-second deep flight prefetch volume <= 12 calls while preserving full accumulated context', () => {
+    const engine = makeDinnerEngine();
+    const scheduled: Array<{ at: number; nodeId: string; depth: number }> = [];
+    const seenPrefetches: Array<{ anc: number; fullText: string }> = [];
+    let totalPrefetches = 0;
+
+    for (let f = 0; f < 360; f += 1) {
+      const now = f * (1000 / 60);
+      for (let i = scheduled.length - 1; i >= 0; i -= 1) {
+        const item = scheduled[i];
+        if (item && item.at <= now) {
+          scheduled.splice(i, 1);
+          attachChildren(
+            engine,
+            item.nodeId,
+            buildPhraseNodes(
+              [
+                { text: `step-${item.depth}`, weight: 0.4, tone: 'agree' },
+                { text: `alt-${item.depth}`, weight: 0.25, tone: 'pivot' },
+                { text: `ask-${item.depth}`, weight: 0.15, tone: 'ask' },
+                { text: `no-${item.depth}`, weight: 0.12, tone: 'decline' },
+                { text: `fun-${item.depth}`, weight: 0.08, tone: 'playful' },
+              ],
+              'agree',
+              now,
+              true,
+            ),
+          );
+        }
+      }
+
+      const res = stepFlight(engine, {
+        px: 0.85,
+        py: 0.5,
+        active: true,
+        dt: 1 / 60,
+        commitX: 0.28,
+        speedMultiplier: 1.0,
+        maxZoomRate: computeLatencyCappedMaxRate(250, 1.0),
+        nowMs: now,
+      });
+
+      for (const c of res.prefetchCandidates) {
+        totalPrefetches += 1;
+        seenPrefetches.push({ anc: engine.ancestors.length, fullText: c.fullText });
+        const depth = c.fullText.split('step-').length;
+        scheduled.push({ at: now + 220, nodeId: c.nodeId, depth });
+      }
+    }
+
+    expect(totalPrefetches).toBeGreaterThan(0);
+    expect(totalPrefetches).toBeLessThanOrEqual(12);
+    expect(engine.stats.committedWords).toBeGreaterThanOrEqual(12);
+
+    const deepCalls = seenPrefetches.filter((p) => p.anc >= 2);
+    expect(deepCalls.length).toBeGreaterThan(0);
+    for (const call of deepCalls) {
+      expect(call.fullText).toContain("Yeah, I'm in —");
+      expect(call.fullText).toContain('where are we thinking?');
+    }
   });
 });

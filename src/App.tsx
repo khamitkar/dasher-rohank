@@ -503,21 +503,20 @@ export default function App() {
     resetWithIntents(contextText, presetId, presetId === 'custom');
   };
 
-  const isAiReady =
-    status.source === 'groq' ||
-    status.source === 'gemini' ||
-    status.hasServerKey ||
-    Boolean(apiKeyDraft.trim());
+  const isLiveActive = status.source === 'groq' || status.source === 'gemini';
+  const isRateLimited =
+    status.source === 'fallback' &&
+    Boolean(status.lastError && /429|rate|quota|limit/i.test(status.lastError));
   const statusLabel =
     status.source === 'groq'
       ? 'Groq'
       : status.source === 'gemini'
         ? 'Gemini 3'
-        : isAiReady
-          ? apiKeyDraft.trim().startsWith('AIza') || status.model.includes('gemini')
-            ? 'Gemini 3'
-            : 'Groq'
-          : 'Demo';
+        : isRateLimited
+          ? 'Rate limit'
+          : status.lastError
+            ? 'Fallback'
+            : 'Demo';
 
   return (
     <div className="app-shell">
@@ -546,9 +545,9 @@ export default function App() {
           onClick={() => setPopover(popover === 'settings' ? 'none' : 'settings')}
           title={status.lastError ?? 'Language model status'}
         >
-          <span className={`status-dot ${isAiReady ? 'is-live' : ''}`} />
+          <span className={`status-dot ${isLiveActive ? 'is-live' : ''}`} />
           <span>{statusLabel}</span>
-          {status.latencyMs !== null && isAiReady ? (
+          {isLiveActive && status.latencyMs !== null ? (
             <span className="status-latency">{status.latencyMs}ms</span>
           ) : null}
         </button>

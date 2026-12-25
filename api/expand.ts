@@ -238,18 +238,17 @@ function buildPrompt(req: ExpandRequest): string {
     ].join('\n');
   }
 
-  const intentHint = req.intentTag ? `Direction: ${req.intentTag}.` : '';
+  const intentHint = req.intentTag ? `Tone direction: ${req.intentTag}.` : '';
   return [
-    'Predict 5 distinct, natural NEXT reply chunks (2-7 words) continuing directly after the written text without repeating it.',
-    'Output ONLY 5 lines in this exact format (tone|weight|next chunk, tone in agree/pivot/ask/decline/playful):',
+    'Give 5 natural NEXT reply chunks (2-7 words) continuing directly after "Written" without repeating it.',
+    'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
     'agree|0.34|sounds great to me.',
-    'ask|0.24|what time should we meet?',
-    '',
-    ctx.length > 0 ? `Replying to: "${ctx}"` : 'Free-form writing.',
-    `Already written: "${typed}"`,
+    'ask|0.24|what time works best?',
+    ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
+    `Written: "${typed}"`,
     intentHint,
   ]
-    .filter((line, idx, arr) => line.length > 0 || idx === 4 || arr[idx - 1] !== '')
+    .filter((line) => line.length > 0)
     .join('\n');
 }
 
@@ -470,7 +469,7 @@ export async function handleExpandRequest(
         provider: 'groq',
         model,
         apiKey: groqKey,
-        maxOutputTokens: req.mode === 'root' ? 340 : 180,
+        maxOutputTokens: req.mode === 'root' ? 340 : 140,
         timeoutMs: req.mode === 'root' ? 3500 : 1800,
       });
     }
@@ -488,7 +487,7 @@ export async function handleExpandRequest(
         provider: 'gemini',
         model,
         apiKey: geminiKey,
-        maxOutputTokens: req.mode === 'root' ? 300 : 180,
+        maxOutputTokens: req.mode === 'root' ? 300 : 140,
         timeoutMs: req.mode === 'root' ? 3800 : 2400,
       });
     }
