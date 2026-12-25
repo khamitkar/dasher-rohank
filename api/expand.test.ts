@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildPrompt,
   handleExpandRequest,
   parseCompactContinue,
   parseCompactRoot,
@@ -139,6 +140,81 @@ describe('api/expand handler', () => {
       for (const phrase of res.phrases) {
         expect(phrase.text.toLowerCase().startsWith('broccoli')).toBe(true);
       }
+    }
+  });
+
+  it('instructs reusing the same real word and forbidding fake words for partialWord prompts', () => {
+    const prompt = buildPrompt({
+      mode: 'continue',
+      context: 'want to suprise my brother together as to scare him?',
+      typed: "When and where? let's pick a location. i was thinki",
+      partialWord: 'thinki',
+    });
+
+    expect(prompt).toContain('REAL, common English word');
+    expect(prompt).toContain('Use the SAME most natural real word on all 5 lines');
+    expect(prompt).toContain('NEVER invent fake or awkward words');
+    expect(prompt).toContain('"thinki"');
+  });
+
+  it('skips remaining Groq models and falls back to Gemini on blocked_api_access', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url.includes('api.groq.com')) {
+        return new Response(
+          JSON.stringify({ error: { code: 'blocked_api_access', message: 'Spend limit reached' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: [
+                      'agree|0.40|thinking behind the door.',
+                      'ask|0.25|thinking upstairs maybe?',
+                      'playful|0.20|thinking in the hallway.',
+                    ].join('\n'),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await handleExpandRequest(
+        {
+          mode: 'continue',
+          context: 'want to suprise my brother together as to scare him?',
+          typed: "When and where? let's pick a location. i was thinki",
+          partialWord: 'thinki',
+        },
+        { groqKey: 'gsk_test', geminiKey: 'AIza_test' },
+      );
+
+      const groqCalls = calls.filter((u) => u.includes('api.groq.com'));
+      const geminiCalls = calls.filter((u) => u.includes('generativelanguage.googleapis.com'));
+      expect(groqCalls).toHaveLength(1);
+      expect(geminiCalls).toHaveLength(1);
+      expect(res.source).toBe('gemini');
+      expect(res.mode).toBe('continue');
+      if (res.mode === 'continue') {
+        expect(res.phrases).toHaveLength(3);
+        expect(res.phrases[0]?.text).toBe('thinking behind the door.');
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

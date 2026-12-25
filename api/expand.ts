@@ -212,7 +212,7 @@ export function parseCompactContinue(raw: string): RawPhraseSpec[] {
   return out;
 }
 
-function buildPrompt(req: ExpandRequest): string {
+export function buildPrompt(req: ExpandRequest): string {
   const ctx = req.context.trim();
   const typed = req.typed.trim();
 
@@ -239,8 +239,11 @@ function buildPrompt(req: ExpandRequest): string {
 
   if (req.partialWord) {
     return [
-      `The user typed "${req.partialWord}" at the end of Written. Finish that word and continue the reply (2-6 words per line).`,
-      `RULE: ALL 5 chunks MUST begin with the exact letters "${req.partialWord}" (completing "${req.partialWord}" into a real word + natural next words). Never repeat words before "${req.partialWord}".`,
+      `The user typed "${req.partialWord}" at the end of Written. Finish that partial word into a REAL, common English word and continue the sentence grammatically (2-6 words per line).`,
+      'RULES:',
+      `- ALL 5 chunks MUST start with a real English word beginning with "${req.partialWord}".`,
+      '- Use the SAME most natural real word on all 5 lines if only one fits (e.g. all 5 starting with "tomorrow ..."), varying the ideas after it. NEVER invent fake or awkward words.',
+      `- Never repeat words before "${req.partialWord}".`,
       'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
       'Example for ending "tomo":',
       'agree|0.34|tomorrow afternoon works great.',
@@ -379,7 +382,12 @@ async function callGroqModel(
       return {
         ok: false,
         error: `Groq ${model} HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
-        retryable: res.status === 429 || res.status >= 500 || res.status === 404,
+        retryable:
+          res.status === 429 ||
+          res.status >= 500 ||
+          res.status === 404 ||
+          res.status === 402 ||
+          errText.includes('blocked_api_access'),
       };
     }
 
@@ -581,8 +589,10 @@ export async function handleExpandRequest(
 
   const prompt = buildPrompt(req);
   let lastError = 'Language model unavailable';
+  let groqBlocked = false;
 
   for (const step of attempts) {
+    if (step.provider === 'groq' && groqBlocked) continue;
     const callStarted = Date.now();
     const result =
       step.provider === 'groq'
@@ -591,6 +601,10 @@ export async function handleExpandRequest(
 
     if (!result.ok) {
       lastError = result.error;
+      if (step.provider === 'groq' && result.error.includes('blocked_api_access')) {
+        groqBlocked = true;
+        continue;
+      }
       if (!result.retryable) break;
       continue;
     }
