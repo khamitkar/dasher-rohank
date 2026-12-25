@@ -39,6 +39,14 @@ const LEAF_BRAKE_START_H = 0.48; // smoothly ease forward zoom when approaching 
 const LEAF_BRAKE_MAX_H = 0.68; // hard horizon cap so newly arrived children ALWAYS appear visible & uncommitted
 
 const NO_LEADING_SPACE_RE = /^[,.;:!?'"’)\]-]/;
+const SENTENCE_END_RE = /[.!?]["'”’)]*$/;
+const ABBREV_END_RE = /(?:^|\s)(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e)\.$/i;
+const URL_PREFIX_RE = /^(?:https?:\/\/|www\.)/i;
+
+function endsWithSentenceBoundary(text: string): boolean {
+  const trimmed = text.trimEnd();
+  return SENTENCE_END_RE.test(trimmed) && !ABBREV_END_RE.test(trimmed);
+}
 
 /**
  * Computes the maximum zoom rate (nats/sec) capped by observed answer generation latency
@@ -101,6 +109,14 @@ export function composeTextFromNodes(nodes: readonly ThoughtNode[]): string {
       case 'phrase': {
         const piece = p.text.trim();
         if (piece.length === 0) break;
+        const capitalizeSentenceStart = (text: string): string =>
+          !NO_LEADING_SPACE_RE.test(text) &&
+          !URL_PREFIX_RE.test(text) &&
+          endsWithSentenceBoundary(out) &&
+          /^[a-z]/.test(text)
+            ? (text[0] ?? '').toUpperCase() + text.slice(1)
+            : text;
+
         if (out.length === 0) {
           out = piece;
         } else if (justExitedSpell && !out.endsWith(' ')) {
@@ -121,12 +137,12 @@ export function composeTextFromNodes(nodes: readonly ThoughtNode[]): string {
           } else if (NO_LEADING_SPACE_RE.test(piece)) {
             out += piece;
           } else {
-            out += ` ${piece}`;
+            out += ` ${capitalizeSentenceStart(piece)}`;
           }
         } else if (out.endsWith(' ') || NO_LEADING_SPACE_RE.test(piece)) {
-          out += piece;
+          out += capitalizeSentenceStart(piece);
         } else {
-          out += ` ${piece}`;
+          out += ` ${capitalizeSentenceStart(piece)}`;
         }
         insideSpellRun = false;
         justExitedSpell = false;

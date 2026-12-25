@@ -145,7 +145,7 @@ export function parseCompactRoot(raw: string): RawIntentSpec[] {
       currPhrase = null;
       intents.push(currIntent);
     } else if (kind === 'P' && currIntent && parts.length >= 3 && currIntent.phrases.length < 3) {
-      const text = cleanText(parts.slice(2).join(' '), 64);
+      const text = cleanText(parts.slice(2).join(' '), 84);
       if (text.length < 2) continue;
       const weight = parseWeight(parts[1], Math.max(0.15, 0.44 - currIntent.phrases.length * 0.1));
       currPhrase = {
@@ -157,7 +157,7 @@ export function parseCompactRoot(raw: string): RawIntentSpec[] {
       };
       currIntent.phrases.push(currPhrase);
     } else if (kind === 'N' && currPhrase && parts.length >= 3 && currPhrase.next.length < 3) {
-      const text = cleanText(parts.slice(2).join(' '), 72);
+      const text = cleanText(parts.slice(2).join(' '), 84);
       if (text.length < 2) continue;
       const weight = parseWeight(parts[1], Math.max(0.15, 0.45 - currPhrase.next.length * 0.1));
       currPhrase.next.push({
@@ -206,7 +206,7 @@ export function parseCompactContinue(raw: string): RawPhraseSpec[] {
 
     const tone = normalizeTone(parts[0], 'neutral');
     const weight = parseWeight(parts[1], Math.max(0.08, 0.34 - out.length * 0.05));
-    const text = cleanText(parts.slice(2).join(' '), 72);
+    const text = cleanText(parts.slice(2).join(' '), 84);
     if (text.length < 2) continue;
     const dedup = text.toLowerCase();
     if (seen.has(dedup)) continue;
@@ -230,31 +230,32 @@ export function buildPrompt(req: ExpandRequest): string {
   if (req.mode === 'root') {
     const scenario =
       ctx.length > 0
-        ? `Replying to: "${ctx}"`
+        ? `Context: "${ctx}"`
         : 'Starting a fresh message or thought with no prompt.';
 
     return [
-      'Generate Thought-Space Dasher reply branches like a sharp, real human texting (natural contractions, punchy 2-6 word phrases, zero clichés).',
+      'Generate Thought-Space Dasher opening branches matching Context (if Context is a chat/question, write sharp human replies; if Context is a writing/story prompt, write direct opening sentences).',
+      'Use natural, grammatical English (never drop a/an/the) with proper capitalization and ending punctuation (., !, or ?).',
       'Output ONLY pipe-separated lines following this exact pattern (example for "Coffee later?"):',
       'I|Count me in|agree|0.34',
       'P|0.55|Yeah, grab me an iced latte.',
-      'P|0.45|Down — what time works?',
+      'P|0.45|Down — what time works for you?',
       'I|Too busy|decline|0.24',
-      'P|0.60|Rain check, swamped today.',
-      'P|0.40|Maybe tomorrow afternoon?',
+      'P|0.60|Rain check, I am swamped today.',
+      'P|0.40|Could we do tomorrow afternoon instead?',
       '',
-      'Now output EXACTLY 5 contrasting intents (most likely first, 1-2 word topic-specific labels, tone in agree/pivot/ask/decline/playful, decimal weights) with EXACTLY 3 punchy P lines (2-6 words each) under each I line.',
+      'Now output EXACTLY 5 contrasting intents (most likely first, 1-2 word topic-specific labels, tone in agree/pivot/ask/decline/playful, decimal weights) with EXACTLY 3 complete P sentences (3-8 words each, ending in ., !, or ?) under each I line.',
       scenario,
     ].join('\n');
   }
 
   if (req.partialWord) {
     return [
-      `The user typed "${req.partialWord}" at the end of Written. Finish that partial word into a REAL, common English word and continue the sentence grammatically (2-6 words per line).`,
+      `The user typed "${req.partialWord}" at the end of Written. Finish that partial word into a REAL, common English word and finish the sentence grammatically (3-8 words per line, ending in ., !, or ?).`,
       'RULES:',
       `- ALL 5 chunks MUST start with a real English word beginning with "${req.partialWord}".`,
       '- Use the SAME most natural real word on all 5 lines if only one fits (e.g. all 5 starting with "tomorrow ..."), varying the ideas after it. NEVER invent fake or awkward words.',
-      `- Never repeat words before "${req.partialWord}".`,
+      '- Write natural English (never drop a/an/the) and never repeat words before the partial word.',
       'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
       'Example for ending "tomo":',
       'agree|0.34|tomorrow afternoon works great.',
@@ -265,11 +266,35 @@ export function buildPrompt(req: ExpandRequest): string {
   }
 
   const intentHint = req.intentTag ? `Tone direction: ${req.intentTag}.` : '';
+  const endsSentence = typed.length === 0 || /[.!?]["'”’)]*$/.test(typed);
+  if (endsSentence) {
+    return [
+      'Give 5 distinct NEXT sentences continuing directly after Written, matching the style and topic of Context (story, text reply, email, etc.).',
+      'RULES:',
+      '- Written just ended a sentence. Start EVERY line with a capital letter.',
+      '- Write natural, grammatical English (keep normal words like a/an/the/his/she — no telegraphic fragments).',
+      '- Keep each sentence crisp (4-9 words) and end with proper punctuation (., !, or ?).',
+      '- Advance the story or thought; never repeat ideas already in Written.',
+      'Format ONLY 5 lines: tone|weight|sentence (tone: agree/pivot/ask/decline/playful)',
+      'agree|0.34|He trotted inside and sniffed every corner.',
+      'playful|0.24|Before long, his tail thumped the floor.',
+      ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
+      `Written: "${typed}"`,
+      intentHint,
+    ]
+      .filter((line) => line.length > 0)
+      .join('\n');
+  }
+
   return [
-    'Give 5 natural NEXT reply chunks (2-7 words) continuing directly after "Written". Never repeat words or ideas already in Written.',
-    'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
-    'agree|0.34|sounds great to me.',
-    'ask|0.24|what time works best?',
+    'Give 5 distinct continuations finishing the incomplete sentence at the end of Written, matching the style and topic of Context.',
+    'RULES:',
+    '- Written stops MID-SENTENCE. Continue grammatically right after its last word (start lowercase unless "I" or a proper noun).',
+    '- Write natural, grammatical English (never drop a/an/the) and end with proper punctuation (., !, or ?).',
+    '- Keep each continuation crisp (3-8 words) and never repeat words already at the end of Written.',
+    'Format ONLY 5 lines: tone|weight|continuation (tone: agree/pivot/ask/decline/playful)',
+    'agree|0.34|there in ten minutes.',
+    'ask|0.24|bringing snacks too, or just drinks?',
     ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
     `Written: "${typed}"`,
     intentHint,
@@ -588,7 +613,7 @@ export async function handleExpandRequest(
         apiKey: cerebrasKey,
         maxOutputTokens: trimmedOverride === 'gpt-oss-120b'
           ? isRoot ? 700 : 540
-          : isRoot ? 340 : 160,
+          : isRoot ? 380 : 200,
         timeoutMs: isRoot ? 3500 : 1800,
       });
     } else if (groqKey) {
@@ -597,7 +622,7 @@ export async function handleExpandRequest(
         model: trimmedOverride,
         apiKey: groqKey,
         maxOutputTokens: trimmedOverride.startsWith('qwen/')
-          ? isRoot ? 340 : 160
+          ? isRoot ? 380 : 200
           : isRoot ? 700 : 540,
         timeoutMs: isRoot ? 4500 : 2800,
       });
@@ -606,7 +631,7 @@ export async function handleExpandRequest(
         provider: 'gemini',
         model: trimmedOverride,
         apiKey: geminiKey,
-        maxOutputTokens: isRoot ? 300 : 160,
+        maxOutputTokens: isRoot ? 360 : 200,
         timeoutMs: isRoot ? 3800 : 2400,
       });
     }
@@ -626,7 +651,7 @@ export async function handleExpandRequest(
         apiKey: cerebrasKey,
         maxOutputTokens: primaryCerebras === 'gpt-oss-120b'
           ? isRoot ? 700 : 540
-          : isRoot ? 340 : 160,
+          : isRoot ? 380 : 200,
         timeoutMs: isRoot ? 3500 : 1800,
       });
     }
@@ -638,7 +663,7 @@ export async function handleExpandRequest(
         model: primaryGroq,
         apiKey: groqKey,
         maxOutputTokens: primaryGroq.startsWith('qwen/')
-          ? isRoot ? 340 : 160
+          ? isRoot ? 380 : 200
           : isRoot ? 700 : 540,
         timeoutMs: isRoot ? 3500 : 1800,
       });
@@ -650,7 +675,7 @@ export async function handleExpandRequest(
         provider: 'gemini',
         model: primaryGemini,
         apiKey: geminiKey,
-        maxOutputTokens: isRoot ? 300 : 160,
+        maxOutputTokens: isRoot ? 360 : 200,
         timeoutMs: isRoot ? 3800 : 2400,
       });
     }
@@ -662,7 +687,7 @@ export async function handleExpandRequest(
           provider: 'cerebras',
           model: secondaryCerebras,
           apiKey: cerebrasKey,
-          maxOutputTokens: isRoot ? 340 : 160,
+          maxOutputTokens: isRoot ? 380 : 200,
           timeoutMs: isRoot ? 3500 : 2000,
         });
       }
@@ -688,7 +713,7 @@ export async function handleExpandRequest(
           provider: 'gemini',
           model: secondaryGemini,
           apiKey: geminiKey,
-          maxOutputTokens: isRoot ? 300 : 160,
+          maxOutputTokens: isRoot ? 360 : 200,
           timeoutMs: isRoot ? 3800 : 2400,
         });
       }

@@ -383,7 +383,7 @@ describe('flight engine invariants', () => {
         nowMs: 6032 + i * 16,
       });
     }
-    expect(engine.committedText).toContain('how about 7:30?');
+    expect(engine.committedText).toContain('How about 7:30?');
   });
 
   it('caps max zoom speed to live generation latency plus next-3-month improvement headroom', () => {
@@ -744,5 +744,56 @@ describe('flight engine invariants', () => {
     expect(spacedRes.prefetchCandidates).toHaveLength(1);
     expect(spacedRes.prefetchCandidates[0]?.partialWord).toBeUndefined();
     expect(spacedRes.prefetchCandidates[0]?.intentTag).toBe('Ask');
+  });
+
+  it('capitalizes phrase starts after sentence-ending punctuation without altering mid-sentence, abbreviations, or spelled chars', () => {
+    const mkNode = (id: string, payload: ThoughtNode['payload']): ThoughtNode => ({
+      id,
+      payload,
+      lo: 0,
+      hi: 1,
+      bornAt: 0,
+      children: null,
+      expandState: 'ready',
+    });
+    const mkChars = (text: string): ThoughtNode[] =>
+      text.split('').map((ch, idx) => mkNode(`sc_${idx}`, { kind: 'char', ch }));
+
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'A golden retriever found a home.', tone: 'agree' }),
+        mkNode('p2', { kind: 'phrase', text: 'he wagged his tail.', tone: 'agree' }),
+      ]),
+    ).toBe('A golden retriever found a home. He wagged his tail.');
+
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'Wait up!', tone: 'playful' }),
+        mkNode('p2', { kind: 'phrase', text: 'are you ready?', tone: 'ask' }),
+        mkNode('p3', { kind: 'phrase', text: 'yes, let us go.', tone: 'agree' }),
+      ]),
+    ).toBe('Wait up! Are you ready? Yes, let us go.');
+
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'I will be', tone: 'agree' }),
+        mkNode('p2', { kind: 'phrase', text: 'there soon.', tone: 'agree' }),
+      ]),
+    ).toBe('I will be there soon.');
+
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'Meet Dr.', tone: 'neutral' }),
+        mkNode('p2', { kind: 'phrase', text: 'smith at 5.', tone: 'neutral' }),
+      ]),
+    ).toBe('Meet Dr. smith at 5.');
+
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'Hello.', tone: 'agree' }),
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('abc'),
+      ]),
+    ).toBe('Hello. abc');
   });
 });

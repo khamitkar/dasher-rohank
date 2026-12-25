@@ -260,7 +260,7 @@ describe('api/expand handler', () => {
       expect(capturedUrl).toBe('https://api.cerebras.ai/v1/chat/completions');
       expect(capturedBody.model).toBe('qwen-3.8-27b');
       expect(capturedBody.reasoning_effort).toBe('none');
-      expect(capturedBody.max_completion_tokens).toBe(160);
+      expect(capturedBody.max_completion_tokens).toBe(200);
       expect('disable_reasoning' in capturedBody).toBe(false);
       expect('include_reasoning' in capturedBody).toBe(false);
       expect(res.source).toBe('cerebras');
@@ -317,5 +317,34 @@ describe('api/expand handler', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('switches buildPrompt between sentence-start, mid-sentence, and context-adaptive root modes', () => {
+    const rootPrompt = buildPrompt({
+      mode: 'root',
+      context: 'write me a story that will make me happy about dogs',
+      typed: '',
+    });
+    expect(rootPrompt).toContain('writing/story prompt');
+    expect(rootPrompt).toContain('never drop a/an/the');
+    expect(rootPrompt).toContain('ending in ., !, or ?');
+
+    const afterSentence = buildPrompt({
+      mode: 'continue',
+      context: 'write me a story that will make me happy about dogs',
+      typed: 'A golden retriever found a home.',
+    });
+    expect(afterSentence).toContain('Start EVERY line with a capital letter');
+    expect(afterSentence).toContain('no telegraphic fragments');
+    expect(afterSentence).toContain('end with proper punctuation');
+
+    const midSentence = buildPrompt({
+      mode: 'continue',
+      context: 'want to go beat up those bad guys?',
+      typed: 'Count me in. gear up, we move at dawn. i will be',
+    });
+    expect(midSentence).toContain('MID-SENTENCE');
+    expect(midSentence).toContain('start lowercase');
+    expect(midSentence).toContain('end with proper punctuation');
   });
 });
