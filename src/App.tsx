@@ -1,6 +1,7 @@
 import {
   Check,
   ChevronDown,
+  CircleHelp,
   Copy,
   RotateCcw,
   SlidersHorizontal,
@@ -8,6 +9,8 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { QuickTour } from './components/QuickTour';
+import { TOUR_STORAGE_KEY } from './components/tourSteps';
 import {
   attachChildren,
   computeLatencyCappedMaxRate,
@@ -63,6 +66,13 @@ export default function App() {
   const [wordCount, setWordCount] = useState<number>(0);
   const [copied, setCopied] = useState<boolean>(false);
   const [popover, setPopover] = useState<ActivePopover>('none');
+  const [tourOpen, setTourOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(TOUR_STORAGE_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
   const [speedMultiplier, setSpeedMultiplier] = useState<number>(1.0);
   const [thumbOffsetEnabled, setThumbOffsetEnabled] = useState<boolean>(true);
   const [isRebuildingRoot, setIsRebuildingRoot] = useState<boolean>(false);
@@ -350,9 +360,27 @@ export default function App() {
     return () => window.cancelAnimationFrame(rafId);
   }, [dispatchPrefetches]);
 
+  const closeTour = useCallback(() => {
+    setTourOpen(false);
+    try {
+      window.localStorage.setItem(TOUR_STORAGE_KEY, '1');
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
+  const openTour = useCallback(() => {
+    pointerRef.current.active = false;
+    pointerRef.current.cruise = false;
+    setPopover('none');
+    setTourOpen(true);
+  }, []);
+
   // Keyboard shortcuts: Space pauses/resumes flight, Escape closes popovers or pauses
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (tourOpen) return;
+
       const target = e.target as HTMLElement | null;
       const isEditing =
         target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
@@ -381,7 +409,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [popover]);
+  }, [popover, tourOpen]);
 
   const updatePointerCoords = useCallback(
     (clientX: number, clientY: number, isTouch: boolean) => {
@@ -405,6 +433,7 @@ export default function App() {
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (tourOpen) return;
     if (popover !== 'none') {
       setPopover('none');
       return;
@@ -558,6 +587,17 @@ export default function App() {
           {isLiveActive && status.latencyMs !== null ? (
             <span className="status-latency">{status.latencyMs}ms</span>
           ) : null}
+        </button>
+
+        <button
+          id="tour-btn"
+          type="button"
+          className={`icon-btn ${tourOpen ? 'is-active' : ''}`}
+          onClick={() => (tourOpen ? closeTour() : openTour())}
+          aria-label="Quick tour"
+          title="Quick tour"
+        >
+          <CircleHelp size={17} />
         </button>
 
         <button
@@ -883,6 +923,8 @@ export default function App() {
           </div>
         </div>
       ) : null}
+
+      {tourOpen ? <QuickTour onClose={closeTour} /> : null}
     </div>
   );
 }
