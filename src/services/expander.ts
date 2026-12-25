@@ -113,7 +113,7 @@ export class ThoughtExpander {
   }
 
   private async postExpand(req: ExpandRequest): Promise<ExpandResponse> {
-    const key = `${req.mode}::${req.context}::${req.typed}::${req.intentTag ?? ''}`;
+    const key = `${req.mode}::${req.context}::${req.typed}::${req.intentTag ?? ''}::${req.partialWord ?? ''}`;
     const existing = this.pendingRequests.get(key);
     if (existing) return existing;
 
@@ -208,8 +208,10 @@ export class ThoughtExpander {
     typed: string,
     intentTag: string,
     fallbackTone: ToneKey,
+    partialWord?: string,
   ): Promise<readonly RawPhraseSpec[]> {
-    const cacheKey = `${context.trim().toLowerCase()}||${typed.trim().toLowerCase()}`;
+    const cleanPartial = partialWord?.trim();
+    const cacheKey = `${context.trim().toLowerCase()}||${typed.trim().toLowerCase()}||${(cleanPartial ?? '').toLowerCase()}`;
     const cached = this.continueCache.get(cacheKey);
     if (cached) return cached;
 
@@ -218,6 +220,7 @@ export class ThoughtExpander {
       context,
       typed,
       intentTag,
+      ...(cleanPartial ? { partialWord: cleanPartial } : {}),
     });
 
     const hasLivePhrases = res.mode === 'continue' && res.phrases.length > 0;

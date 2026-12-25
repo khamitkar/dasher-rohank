@@ -11,7 +11,6 @@ import type {
 const GROQ_MODEL_CHAIN = [
   'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
 ] as const;
 
 const GEMINI_MODEL_CHAIN = [
@@ -238,9 +237,22 @@ function buildPrompt(req: ExpandRequest): string {
     ].join('\n');
   }
 
+  if (req.partialWord) {
+    return [
+      `The user typed "${req.partialWord}" at the end of Written. Finish that word and continue the reply (2-6 words per line).`,
+      `RULE: ALL 5 chunks MUST begin with the exact letters "${req.partialWord}" (completing "${req.partialWord}" into a real word + natural next words). Never repeat words before "${req.partialWord}".`,
+      'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
+      'Example for ending "tomo":',
+      'agree|0.34|tomorrow afternoon works great.',
+      'ask|0.24|tomorrow around 7 maybe?',
+      ctx.length > 0 ? `Context: "${ctx}"` : 'Free writing.',
+      `Written: "${typed}"`,
+    ].join('\n');
+  }
+
   const intentHint = req.intentTag ? `Tone direction: ${req.intentTag}.` : '';
   return [
-    'Give 5 natural NEXT reply chunks (2-7 words) continuing directly after "Written" without repeating it.',
+    'Give 5 natural NEXT reply chunks (2-7 words) continuing directly after "Written". Never repeat words or ideas already in Written.',
     'Format ONLY 5 lines: tone|weight|chunk (tone: agree/pivot/ask/decline/playful)',
     'agree|0.34|sounds great to me.',
     'ask|0.24|what time works best?',
@@ -252,7 +264,34 @@ function buildPrompt(req: ExpandRequest): string {
     .join('\n');
 }
 
-function localFallbackPhrases(typed: string): RawPhraseSpec[] {
+function localFallbackPhrases(
+  typed: string,
+  context?: string,
+  partialWord?: string,
+): RawPhraseSpec[] {
+  const cleanPartial = partialWord?.trim();
+  if (cleanPartial && context) {
+    const words = context.match(/[A-Za-z][A-Za-z'’-]{2,}/g) ?? [];
+    const lowerPartial = cleanPartial.toLowerCase();
+    const matched = words.find(
+      (w) => w.toLowerCase().startsWith(lowerPartial) && w.length > cleanPartial.length,
+    );
+    if (matched) {
+      const firstChar = matched[0] ?? '';
+      const completion =
+        /[a-z]/.test(cleanPartial[0] ?? '') && /^[A-Z][a-z]/.test(matched)
+          ? firstChar.toLowerCase() + matched.slice(1)
+          : matched;
+      return [
+        { text: `${completion} instead.`, weight: 0.3, tone: 'pivot', endOfSentence: true },
+        { text: `${completion} sounds great.`, weight: 0.24, tone: 'agree', endOfSentence: true },
+        { text: `${completion}, honestly.`, weight: 0.18, tone: 'neutral', endOfSentence: true },
+        { text: `${completion} maybe?`, weight: 0.16, tone: 'ask', endOfSentence: true },
+        { text: `${completion}, not that.`, weight: 0.12, tone: 'decline', endOfSentence: true },
+      ];
+    }
+  }
+
   const endsSentence = /[.!?]$/.test(typed.trim());
   if (endsSentence) {
     return [
@@ -291,7 +330,7 @@ function fallbackResponse(
 
   return {
     mode: 'continue',
-    phrases: localFallbackPhrases(req.typed),
+    phrases: localFallbackPhrases(req.typed, req.context, req.partialWord),
     source: 'fallback',
     model: 'local-demo',
     latencyMs,
@@ -433,6 +472,8 @@ export async function handleExpandRequest(
   const body =
     rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : {};
 
+  const rawPartial =
+    typeof body.partialWord === 'string' ? cleanText(body.partialWord, 32) : '';
   const req: ExpandRequest = {
     mode: body.mode === 'root' ? 'root' : 'continue',
     context: cleanText(body.context, 600),
@@ -440,6 +481,7 @@ export async function handleExpandRequest(
     ...(typeof body.intentTag === 'string'
       ? { intentTag: cleanText(body.intentTag, 32) }
       : {}),
+    ...(rawPartial ? { partialWord: rawPartial } : {}),
   };
 
   const creds: ExpandCredentials =
@@ -457,39 +499,83 @@ export async function handleExpandRequest(
   }
 
   const attempts: ProviderAttempt[] = [];
-  if (groqKey) {
-    const envGroqModel = process.env.GROQ_MODEL?.trim();
-    const groqModels = modelOverride?.trim()
-      ? [modelOverride.trim()]
-      : envGroqModel
-        ? [envGroqModel, ...GROQ_MODEL_CHAIN.filter((m) => m !== envGroqModel)]
-        : [...GROQ_MODEL_CHAIN];
-    for (const model of groqModels) {
+  const isRoot = req.mode === 'root';
+  const trimmedOverride = modelOverride?.trim();
+
+  if (trimmedOverride) {
+    if (groqKey) {
       attempts.push({
         provider: 'groq',
-        model,
+        model: trimmedOverride,
         apiKey: groqKey,
-        maxOutputTokens: req.mode === 'root' ? 340 : 140,
-        timeoutMs: req.mode === 'root' ? 3500 : 1800,
+        maxOutputTokens: trimmedOverride.startsWith('qwen/')
+          ? isRoot ? 340 : 160
+          : isRoot ? 700 : 540,
+        timeoutMs: isRoot ? 4500 : 2800,
       });
-    }
-  }
-
-  if (geminiKey && (!modelOverride?.trim() || !groqKey)) {
-    const envGeminiModel = process.env.GEMINI_MODEL?.trim();
-    const geminiModels = modelOverride?.trim()
-      ? [modelOverride.trim()]
-      : envGeminiModel
-        ? [envGeminiModel, ...GEMINI_MODEL_CHAIN.filter((m) => m !== envGeminiModel)]
-        : [...GEMINI_MODEL_CHAIN];
-    for (const model of geminiModels) {
+    } else if (geminiKey) {
       attempts.push({
         provider: 'gemini',
-        model,
+        model: trimmedOverride,
         apiKey: geminiKey,
-        maxOutputTokens: req.mode === 'root' ? 300 : 140,
-        timeoutMs: req.mode === 'root' ? 3800 : 2400,
+        maxOutputTokens: isRoot ? 300 : 160,
+        timeoutMs: isRoot ? 3800 : 2400,
       });
+    }
+  } else {
+    // Interleaved fast-first chain:
+    // 1. Groq Qwen3.8-27B (~200ms, 0 reasoning tokens)
+    // 2. Gemini 3.1 Flash-Lite (~580ms, 0 reasoning tokens)
+    // 3. Groq GPT-OSS-120B (generous reasoning budget so content is never starved empty)
+    // 4. Gemini 3 Flash Preview (final backup)
+    if (groqKey) {
+      const primaryGroq = process.env.GROQ_MODEL?.trim() || GROQ_MODEL_CHAIN[0];
+      attempts.push({
+        provider: 'groq',
+        model: primaryGroq,
+        apiKey: groqKey,
+        maxOutputTokens: primaryGroq.startsWith('qwen/')
+          ? isRoot ? 340 : 160
+          : isRoot ? 700 : 540,
+        timeoutMs: isRoot ? 3500 : 1800,
+      });
+    }
+
+    if (geminiKey) {
+      const primaryGemini = process.env.GEMINI_MODEL?.trim() || GEMINI_MODEL_CHAIN[0];
+      attempts.push({
+        provider: 'gemini',
+        model: primaryGemini,
+        apiKey: geminiKey,
+        maxOutputTokens: isRoot ? 300 : 160,
+        timeoutMs: isRoot ? 3800 : 2400,
+      });
+    }
+
+    if (groqKey) {
+      const secondaryGroq = GROQ_MODEL_CHAIN[1];
+      if (!attempts.some((a) => a.provider === 'groq' && a.model === secondaryGroq)) {
+        attempts.push({
+          provider: 'groq',
+          model: secondaryGroq,
+          apiKey: groqKey,
+          maxOutputTokens: isRoot ? 700 : 540,
+          timeoutMs: isRoot ? 4500 : 2800,
+        });
+      }
+    }
+
+    if (geminiKey) {
+      const secondaryGemini = GEMINI_MODEL_CHAIN[2];
+      if (!attempts.some((a) => a.provider === 'gemini' && a.model === secondaryGemini)) {
+        attempts.push({
+          provider: 'gemini',
+          model: secondaryGemini,
+          apiKey: geminiKey,
+          maxOutputTokens: isRoot ? 300 : 160,
+          timeoutMs: isRoot ? 3800 : 2400,
+        });
+      }
     }
   }
 

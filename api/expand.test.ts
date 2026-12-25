@@ -120,4 +120,25 @@ describe('api/expand handler', () => {
       geminiKey: 'AIza_srv',
     });
   });
+
+  it('completes mid-word partialWord from context in offline fallback mode', async () => {
+    const res = await handleExpandRequest(
+      {
+        mode: 'continue',
+        context: 'do you want to eat broccoli pizza? i want you to suffer',
+        typed: 'What’s the menu? i want to have brocc',
+        partialWord: 'brocc',
+      },
+      undefined,
+    );
+
+    expect(res.mode).toBe('continue');
+    expect(res.source).toBe('fallback');
+    if (res.mode === 'continue') {
+      expect(res.phrases).toHaveLength(5);
+      for (const phrase of res.phrases) {
+        expect(phrase.text.toLowerCase().startsWith('broccoli')).toBe(true);
+      }
+    }
+  });
 });

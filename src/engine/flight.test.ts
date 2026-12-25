@@ -551,4 +551,198 @@ describe('flight engine invariants', () => {
       expect(call.fullText).toContain('where are we thinking?');
     }
   });
+
+  it('merges mid-word spell_exit completions cleanly without duplicating prefix or inserting extra space', () => {
+    const mkChars = (str: string): ThoughtNode[] =>
+      str.split('').map((ch, idx) => ({
+        id: `c_${idx}`,
+        payload: { kind: 'char', ch },
+        lo: 0,
+        hi: 1,
+        bornAt: 0,
+        children: null,
+        expandState: 'ready',
+      }));
+
+    const mkNode = (id: string, payload: ThoughtNode['payload']): ThoughtNode => ({
+      id,
+      payload,
+      lo: 0,
+      hi: 1,
+      bornAt: 0,
+      children: null,
+      expandState: 'ready',
+    });
+
+    // 1. Classic broccoli case: lowercase partial merged with lowercase completion
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'What’s the menu?', tone: 'ask' }),
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('i want to have brocc'),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'broccoli pasta instead.', tone: 'pivot' }),
+      ]),
+    ).toBe('What’s the menu? i want to have broccoli pasta instead.');
+
+    // 2. Preserves lowercase when model capitalizes mid-sentence word
+    expect(
+      composeTextFromNodes([
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('i want to have brocc'),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'Broccoli pasta instead.', tone: 'pivot' }),
+      ]),
+    ).toBe('i want to have broccoli pasta instead.');
+
+    // 3. Complete word repeated by model -> deduplicates cleanly
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'Sounds good,', tone: 'agree' }),
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('toit'),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'toit at 7:30?', tone: 'agree' }),
+      ]),
+    ).toBe('Sounds good, toit at 7:30?');
+
+    // 4. Complete word NOT repeated -> inserts single space
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'Sounds good,', tone: 'agree' }),
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('toit'),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'at 7:30?', tone: 'agree' }),
+      ]),
+    ).toBe('Sounds good, toit at 7:30?');
+
+    // 5. Trailing space before spell_exit -> no double space
+    expect(
+      composeTextFromNodes([
+        mkNode('p1', { kind: 'phrase', text: 'Sounds good,', tone: 'agree' }),
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('toit '),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'at 7:30?', tone: 'agree' }),
+      ]),
+    ).toBe('Sounds good, toit at 7:30?');
+
+    // 6. Never clobbers standalone 'I' or 'a'
+    expect(
+      composeTextFromNodes([
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('I'),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'in fact love it', tone: 'agree' }),
+      ]),
+    ).toBe('I in fact love it');
+    expect(
+      composeTextFromNodes([
+        mkNode('sg', { kind: 'spell_gate' }),
+        ...mkChars('want a'),
+        mkNode('ex', { kind: 'spell_exit' }),
+        mkNode('p2', { kind: 'phrase', text: 'apple pie', tone: 'agree' }),
+      ]),
+    ).toBe('want a apple pie');
+  });
+
+  it('emits partialWord (and clears stale intentTag) when steering into spell_exit mid-word, and omits it after a space', () => {
+    const buildChain = (spelled: string) => {
+      const exitNode: ThoughtNode = {
+        id: 'exit_node',
+        payload: { kind: 'spell_exit' },
+        lo: 0,
+        hi: 0.25,
+        bornAt: 0,
+        children: null,
+        expandState: 'idle',
+      };
+      const tailChar: ThoughtNode = {
+        id: 'ch_last',
+        payload: { kind: 'char', ch: spelled[spelled.length - 1] ?? ' ' },
+        lo: 0,
+        hi: 1,
+        bornAt: 0,
+        children: [exitNode],
+        expandState: 'ready',
+      };
+      const prefixChars: ThoughtNode[] = spelled
+        .slice(0, -1)
+        .split('')
+        .map((ch, idx) => ({
+          id: `ch_${idx}`,
+          payload: { kind: 'char', ch },
+          lo: 0,
+          hi: 1,
+          bornAt: 0,
+          children: null,
+          expandState: 'ready',
+        }));
+      const intentNode: ThoughtNode = {
+        id: 'in_ask',
+        payload: { kind: 'intent', tag: 'Ask', tone: 'ask' },
+        lo: 0,
+        hi: 1,
+        bornAt: 0,
+        children: null,
+        expandState: 'ready',
+      };
+      const menuNode: ThoughtNode = {
+        id: 'ph_menu',
+        payload: { kind: 'phrase', text: 'What’s the menu?', tone: 'ask' },
+        lo: 0,
+        hi: 1,
+        bornAt: 0,
+        children: null,
+        expandState: 'ready',
+      };
+      const gateNode: ThoughtNode = {
+        id: 'sg_1',
+        payload: { kind: 'spell_gate' },
+        lo: 0,
+        hi: 1,
+        bornAt: 0,
+        children: null,
+        expandState: 'ready',
+      };
+      const engine = createEngine(tailChar);
+      engine.ancestors = [
+        { node: intentNode, childIndex: 0 },
+        { node: menuNode, childIndex: 0 },
+        { node: gateNode, childIndex: 0 },
+        ...prefixChars.map((n) => ({ node: n, childIndex: 0 })),
+      ];
+      return engine;
+    };
+
+    const midWordEngine = buildChain('i want to have brocc');
+    const midRes = stepFlight(midWordEngine, {
+      px: 0.8,
+      py: 0.1,
+      active: true,
+      dt: 1 / 60,
+      commitX: 0.28,
+      speedMultiplier: 1,
+      nowMs: 16,
+    });
+    expect(midRes.prefetchCandidates).toHaveLength(1);
+    expect(midRes.prefetchCandidates[0]?.partialWord).toBe('brocc');
+    expect(midRes.prefetchCandidates[0]?.intentTag).toBe('');
+    expect(midRes.prefetchCandidates[0]?.fullText).toBe('What’s the menu? i want to have brocc');
+
+    const spacedEngine = buildChain('i want to have broccoli ');
+    const spacedRes = stepFlight(spacedEngine, {
+      px: 0.8,
+      py: 0.1,
+      active: true,
+      dt: 1 / 60,
+      commitX: 0.28,
+      speedMultiplier: 1,
+      nowMs: 16,
+    });
+    expect(spacedRes.prefetchCandidates).toHaveLength(1);
+    expect(spacedRes.prefetchCandidates[0]?.partialWord).toBeUndefined();
+    expect(spacedRes.prefetchCandidates[0]?.intentTag).toBe('Ask');
+  });
 });

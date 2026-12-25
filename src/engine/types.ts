@@ -70,6 +70,7 @@ export interface PrefetchCandidate {
   readonly intentTag: string;
   readonly tone: ToneKey;
   readonly mode: 'continue' | 'root';
+  readonly partialWord?: string;
 }
 
 export interface StepResult {
@@ -98,6 +99,7 @@ export interface ExpandRequest {
   readonly context: string;
   readonly typed: string;
   readonly intentTag?: string;
+  readonly partialWord?: string;
 }
 
 export type ExpandSource = 'groq' | 'gemini' | 'fallback';

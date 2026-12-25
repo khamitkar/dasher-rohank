@@ -143,7 +143,7 @@ export default function App() {
 
       for (const c of candidates) {
         void expander
-          .expandContinue(currentCtx, c.fullText, c.intentTag, c.tone)
+          .expandContinue(currentCtx, c.fullText, c.intentTag, c.tone, c.partialWord)
           .then((phrases) => {
             if (phrases.length === 0) {
               resetPendingNode(engineRef.current, c.nodeId);

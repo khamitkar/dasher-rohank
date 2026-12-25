@@ -72,6 +72,7 @@ export function computeLatencyCappedMaxRate(
 export function composeTextFromNodes(nodes: readonly ThoughtNode[]): string {
   let out = '';
   let insideSpellRun = false;
+  let justExitedSpell = false;
 
   for (const node of nodes) {
     const p: NodePayload = node.payload;
@@ -79,31 +80,56 @@ export function composeTextFromNodes(nodes: readonly ThoughtNode[]): string {
       case 'root':
       case 'intent':
         insideSpellRun = false;
+        justExitedSpell = false;
         break;
       case 'spell_gate':
         if (out.length > 0 && !out.endsWith(' ')) {
           out += ' ';
         }
         insideSpellRun = true;
+        justExitedSpell = false;
         break;
       case 'spell_exit':
         insideSpellRun = false;
+        justExitedSpell = true;
         break;
       case 'char':
         out += p.ch;
         insideSpellRun = true;
+        justExitedSpell = false;
         break;
       case 'phrase': {
         const piece = p.text.trim();
         if (piece.length === 0) break;
         if (out.length === 0) {
           out = piece;
+        } else if (justExitedSpell && !out.endsWith(' ')) {
+          const match = /([A-Za-z0-9'’-]+)$/.exec(out);
+          const trailing = match?.[1] ?? '';
+          if (
+            trailing.length >= 1 &&
+            trailing !== 'I' &&
+            trailing !== 'a' &&
+            piece.toLowerCase().startsWith(trailing.toLowerCase())
+          ) {
+            const firstChar = piece[0] ?? '';
+            const mergedPiece =
+              /[a-z]/.test(trailing[0] ?? '') && /^[A-Z][a-z]/.test(piece)
+                ? firstChar.toLowerCase() + piece.slice(1)
+                : piece;
+            out = out.slice(0, out.length - trailing.length) + mergedPiece;
+          } else if (NO_LEADING_SPACE_RE.test(piece)) {
+            out += piece;
+          } else {
+            out += ` ${piece}`;
+          }
         } else if (out.endsWith(' ') || NO_LEADING_SPACE_RE.test(piece)) {
           out += piece;
         } else {
           out += ` ${piece}`;
         }
         insideSpellRun = false;
+        justExitedSpell = false;
         break;
       }
       default: {
@@ -318,6 +344,7 @@ function lastCharacterOf(text: string): string {
 
 const CENTER_PREFETCH_MIN_H = 0.12;
 const STEER_PREFETCH_MIN_H = 0.16;
+const STEER_SPELL_EXIT_MIN_H = 0.08;
 const MAX_CONCURRENT_PREFETCH = 2;
 
 /**
@@ -367,6 +394,7 @@ interface TrajectoryTarget {
   readonly fullText: string;
   readonly intentTag: string;
   readonly tone: ToneKey;
+  readonly partialWord?: string;
 }
 
 /**
@@ -425,6 +453,20 @@ function findDeepestWithPrefixAlongY(
     }
   }
 
+  let partialWord: string | undefined;
+  if (curr.payload.kind === 'spell_exit') {
+    const beforeExit = pathNodes.slice(0, -1);
+    const prev = beforeExit[beforeExit.length - 1];
+    if (prev?.payload.kind === 'char' && prev.payload.ch !== ' ') {
+      const rawBeforeExit = composeTextFromNodes(beforeExit);
+      const m = /([A-Za-z0-9'’-]+)$/.exec(rawBeforeExit);
+      partialWord = m?.[1];
+      if (partialWord) {
+        intent = '';
+      }
+    }
+  }
+
   return {
     node: curr,
     y0,
@@ -432,6 +474,7 @@ function findDeepestWithPrefixAlongY(
     fullText: composeTextFromNodes(pathNodes),
     intentTag: intent,
     tone,
+    ...(partialWord ? { partialWord } : {}),
   };
 }
 
@@ -576,10 +619,14 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
     cy,
   );
   const centerH = centerTarget.y1 - centerTarget.y0;
+  const centerMinH =
+    input.active && centerTarget.node.payload.kind === 'spell_exit'
+      ? STEER_SPELL_EXIT_MIN_H
+      : CENTER_PREFETCH_MIN_H;
   if (
     isAsyncSemanticLeaf(centerTarget.node) &&
     centerTarget.node.expandState === 'idle' &&
-    centerH >= CENTER_PREFETCH_MIN_H &&
+    centerH >= centerMinH &&
     (input.active || state.ancestors.length === 0 || centerH >= 0.36)
   ) {
     centerTarget.node.expandState = 'pending';
@@ -589,6 +636,7 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
       intentTag: centerTarget.intentTag,
       tone: centerTarget.tone,
       mode: 'continue',
+      ...(centerTarget.partialWord ? { partialWord: centerTarget.partialWord } : {}),
     });
   }
 
@@ -607,11 +655,15 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
       input.py,
     );
     const steerH = steerTarget.y1 - steerTarget.y0;
+    const steerMinH =
+      steerTarget.node.payload.kind === 'spell_exit'
+        ? STEER_SPELL_EXIT_MIN_H
+        : STEER_PREFETCH_MIN_H;
     if (
       steerTarget.node.id !== centerTarget.node.id &&
       isAsyncSemanticLeaf(steerTarget.node) &&
       steerTarget.node.expandState === 'idle' &&
-      steerH >= STEER_PREFETCH_MIN_H
+      steerH >= steerMinH
     ) {
       steerTarget.node.expandState = 'pending';
       prefetchCandidates.push({
@@ -620,6 +672,7 @@ export function stepFlight(state: EngineState, input: PointerInput): StepResult 
         intentTag: steerTarget.intentTag,
         tone: steerTarget.tone,
         mode: 'continue',
+        ...(steerTarget.partialWord ? { partialWord: steerTarget.partialWord } : {}),
       });
     }
   }
