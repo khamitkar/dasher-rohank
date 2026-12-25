@@ -20,7 +20,7 @@ import {
 import { buildCompletedChildren, buildPhraseNodes, buildRootFromIntents } from './engine/layout';
 import { CONTEXT_PRESETS } from './engine/presets';
 import { renderFlightCanvas } from './engine/renderer';
-import type { EngineState, PrefetchCandidate, RawIntentSpec } from './engine/types';
+import { MAX_CONTEXT_CHARS, type EngineState, type PrefetchCandidate, type RawIntentSpec } from './engine/types';
 import { ThoughtExpander, type ExpanderStatus } from './services/expander';
 
 type ActivePopover = 'none' | 'context' | 'settings';
@@ -491,7 +491,8 @@ export default function App() {
 
   const handleApplyContext = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = draftContext.trim();
+    const trimmed = draftContext.replace(/\s+/g, ' ').trim().slice(0, MAX_CONTEXT_CHARS);
+    setDraftContext(trimmed);
     const matched = CONTEXT_PRESETS.find(
       (p) => p.context.trim().toLowerCase() === trimmed.toLowerCase(),
     );
@@ -721,15 +722,24 @@ export default function App() {
           </div>
 
           <form onSubmit={handleApplyContext}>
-            <label htmlFor="custom-context-input" className="field-label">
-              Or paste any message / topic
-            </label>
+            <div className="field-label-row">
+              <label htmlFor="custom-context-input" className="field-label">
+                Or paste any message / topic
+              </label>
+              <span
+                id="context-char-counter"
+                className={`char-counter ${draftContext.length >= MAX_CONTEXT_CHARS ? 'is-limit' : ''}`}
+              >
+                {draftContext.length}/{MAX_CONTEXT_CHARS}
+              </span>
+            </div>
             <textarea
               id="custom-context-input"
               className="text-input"
               rows={2}
+              maxLength={MAX_CONTEXT_CHARS}
               value={draftContext}
-              onChange={(e) => setDraftContext(e.target.value)}
+              onChange={(e) => setDraftContext(e.target.value.slice(0, MAX_CONTEXT_CHARS))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();

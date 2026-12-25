@@ -1,3 +1,5 @@
+export const MAX_CONTEXT_CHARS = 240;
+
 export type ToneKey =
   | 'agree'
   | 'pivot'

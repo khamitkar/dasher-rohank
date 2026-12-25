@@ -141,7 +141,18 @@ export class ThoughtExpander {
       body: JSON.stringify(req),
     })
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const payload = (await res.json()) as { error?: unknown };
+            if (typeof payload.error === 'string' && payload.error.trim().length > 0) {
+              detail = payload.error.trim();
+            }
+          } catch {
+            // Fall back to HTTP status string
+          }
+          throw new Error(detail);
+        }
         return (await res.json()) as ExpandResponse;
       })
       .then((data) => {
