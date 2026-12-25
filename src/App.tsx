@@ -503,20 +503,23 @@ export default function App() {
     resetWithIntents(contextText, presetId, presetId === 'custom');
   };
 
-  const isLiveActive = status.source === 'groq' || status.source === 'gemini';
+  const isLiveActive =
+    status.source === 'cerebras' || status.source === 'groq' || status.source === 'gemini';
   const isRateLimited =
     status.source === 'fallback' &&
     Boolean(status.lastError && /429|rate|quota|limit/i.test(status.lastError));
   const statusLabel =
-    status.source === 'groq'
-      ? 'Groq'
-      : status.source === 'gemini'
-        ? 'Gemini 3'
-        : isRateLimited
-          ? 'Rate limit'
-          : status.lastError
-            ? 'Fallback'
-            : 'Demo';
+    status.source === 'cerebras'
+      ? 'Cerebras'
+      : status.source === 'groq'
+        ? 'Groq'
+        : status.source === 'gemini'
+          ? 'Gemini 3'
+          : isRateLimited
+            ? 'Rate limit'
+            : status.lastError
+              ? 'Fallback'
+              : 'Demo';
 
   return (
     <div className="app-shell">
@@ -818,7 +821,7 @@ export default function App() {
           <div className="setting-group">
             <form onSubmit={handleSaveApiKey}>
               <label htmlFor="gemini-key-input" className="field-label">
-                API key {status.hasServerKey ? '(server connected)' : '(Groq or Gemini)'}
+                API key {status.hasServerKey ? '(server connected)' : '(Cerebras, Groq, or Gemini)'}
               </label>
               <input
                 id="gemini-key-input"
@@ -828,21 +831,29 @@ export default function App() {
                 onChange={(e) => setApiKeyDraft(e.target.value)}
                 placeholder={
                   status.hasServerKey
-                    ? 'Optional: paste a Groq (gsk_…) or Gemini (AIza…) key'
-                    : 'gsk_… (Groq) or AIza… (Gemini)'
+                    ? 'Optional: paste a Cerebras (csk-…), Groq (gsk_…), or Gemini key'
+                    : 'csk-… (Cerebras), gsk_… (Groq), or AIza… (Gemini)'
                 }
                 autoComplete="off"
               />
               <p className="help-note">
-                Stored only in your browser when set here. Free keys from{' '}
+                Stored only in your browser when set here. Keys from{' '}
+                <a
+                  href="https://cloud.cerebras.ai"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Cerebras
+                </a>
+                ,{' '}
                 <a
                   href="https://console.groq.com/keys"
                   target="_blank"
                   rel="noreferrer"
                 >
                   Groq
-                </a>{' '}
-                or{' '}
+                </a>
+                , or{' '}
                 <a
                   href="https://aistudio.google.com/apikey"
                   target="_blank"

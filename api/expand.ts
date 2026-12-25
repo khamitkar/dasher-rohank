@@ -8,6 +8,11 @@ import type {
   ToneKey,
 } from '../src/engine/types.ts';
 
+const CEREBRAS_MODEL_CHAIN = [
+  'qwen-3.8-27b',
+  'inkling-2-small',
+] as const;
+
 const GROQ_MODEL_CHAIN = [
   'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
@@ -29,6 +34,7 @@ const VALID_TONES: ReadonlySet<ToneKey> = new Set([
 ]);
 
 export interface ExpandCredentials {
+  readonly cerebrasKey?: string;
   readonly groqKey?: string;
   readonly geminiKey?: string;
 }
@@ -64,26 +70,31 @@ function cleanPipeLine(line: string): string {
 
 /**
  * Resolves explicit user-supplied API key vs server environment keys.
+ * - csk-... client key -> routes exclusively to Cerebras
  * - gsk_... client key -> routes exclusively to Groq (never silently masked by server key)
  * - any other non-empty client key -> routes exclusively to Gemini
- * - no client key -> server Groq primary with server Gemini automatic fallback
+ * - no client key -> server Cerebras -> Groq -> Gemini automatic fallback
  */
 export function resolveClientCredentials(
   clientKey: string | undefined,
-  serverGroq: string | undefined,
-  serverGemini: string | undefined,
+  serverKeys: ExpandCredentials,
 ): ExpandCredentials {
   const trimmedClient = clientKey?.trim();
   if (trimmedClient) {
+    if (trimmedClient.startsWith('csk-')) {
+      return { cerebrasKey: trimmedClient };
+    }
     if (trimmedClient.startsWith('gsk_')) {
       return { groqKey: trimmedClient };
     }
     return { geminiKey: trimmedClient };
   }
 
-  const groq = serverGroq?.trim();
-  const gemini = serverGemini?.trim();
+  const cerebras = serverKeys.cerebrasKey?.trim();
+  const groq = serverKeys.groqKey?.trim();
+  const gemini = serverKeys.geminiKey?.trim();
   return {
+    ...(cerebras ? { cerebrasKey: cerebras } : {}),
     ...(groq ? { groqKey: groq } : {}),
     ...(gemini ? { geminiKey: gemini } : {}),
   };
@@ -345,6 +356,62 @@ type ProviderCallResult =
   | { ok: true; text: string }
   | { ok: false; error: string; retryable: boolean };
 
+async function callCerebrasModel(
+  model: string,
+  apiKey: string,
+  prompt: string,
+  maxOutputTokens: number,
+  timeoutMs: number,
+): Promise<ProviderCallResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch('https://api.cerebras.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.7,
+        max_completion_tokens: maxOutputTokens,
+        reasoning_effort: model === 'gpt-oss-120b' ? 'low' : 'none',
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        error: `Cerebras ${model} HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
+        retryable:
+          res.status === 429 ||
+          res.status >= 500 ||
+          res.status === 404 ||
+          res.status === 402,
+      };
+    }
+
+    const payload = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawText = payload.choices?.[0]?.message?.content?.trim();
+    if (!rawText) {
+      return { ok: false, error: `Empty response from Cerebras ${model}`, retryable: true };
+    }
+    return { ok: true, text: rawText };
+  } catch (err) {
+    clearTimeout(timeout);
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return { ok: false, error: `Cerebras ${model}: ${msg}`, retryable: true };
+  }
+}
+
 async function callGroqModel(
   model: string,
   apiKey: string,
@@ -494,15 +561,18 @@ export async function handleExpandRequest(
 
   const creds: ExpandCredentials =
     typeof apiKeyOrCreds === 'string'
-      ? apiKeyOrCreds.trim().startsWith('gsk_')
-        ? { groqKey: apiKeyOrCreds.trim() }
-        : { geminiKey: apiKeyOrCreds.trim() }
+      ? apiKeyOrCreds.trim().startsWith('csk-')
+        ? { cerebrasKey: apiKeyOrCreds.trim() }
+        : apiKeyOrCreds.trim().startsWith('gsk_')
+          ? { groqKey: apiKeyOrCreds.trim() }
+          : { geminiKey: apiKeyOrCreds.trim() }
       : apiKeyOrCreds ?? {};
 
+  const cerebrasKey = creds.cerebrasKey?.trim();
   const groqKey = creds.groqKey?.trim();
   const geminiKey = creds.geminiKey?.trim();
 
-  if (!groqKey && !geminiKey) {
+  if (!cerebrasKey && !groqKey && !geminiKey) {
     return fallbackResponse(req, startedAt);
   }
 
@@ -511,7 +581,17 @@ export async function handleExpandRequest(
   const trimmedOverride = modelOverride?.trim();
 
   if (trimmedOverride) {
-    if (groqKey) {
+    if (cerebrasKey) {
+      attempts.push({
+        provider: 'cerebras',
+        model: trimmedOverride,
+        apiKey: cerebrasKey,
+        maxOutputTokens: trimmedOverride === 'gpt-oss-120b'
+          ? isRoot ? 700 : 540
+          : isRoot ? 340 : 160,
+        timeoutMs: isRoot ? 3500 : 1800,
+      });
+    } else if (groqKey) {
       attempts.push({
         provider: 'groq',
         model: trimmedOverride,
@@ -532,10 +612,25 @@ export async function handleExpandRequest(
     }
   } else {
     // Interleaved fast-first chain:
-    // 1. Groq Qwen3.8-27B (~200ms, 0 reasoning tokens)
-    // 2. Gemini 3.1 Flash-Lite (~580ms, 0 reasoning tokens)
-    // 3. Groq GPT-OSS-120B (generous reasoning budget so content is never starved empty)
-    // 4. Gemini 3 Flash Preview (final backup)
+    // 1. Cerebras Qwen 3.8 27B (~1,850 tok/s, 300 RPM, reasoning disabled)
+    // 2. Groq Qwen3.8-27B (~200ms, 0 reasoning tokens)
+    // 3. Gemini 3.1 Flash-Lite (~580ms, 0 reasoning tokens)
+    // 4. Cerebras Inkling 2 Small (reasoning disabled backup)
+    // 5. Groq GPT-OSS-120B (generous reasoning budget so content is never starved empty)
+    // 6. Gemini 3 Flash Preview (final backup)
+    if (cerebrasKey) {
+      const primaryCerebras = process.env.CEREBRAS_MODEL?.trim() || CEREBRAS_MODEL_CHAIN[0];
+      attempts.push({
+        provider: 'cerebras',
+        model: primaryCerebras,
+        apiKey: cerebrasKey,
+        maxOutputTokens: primaryCerebras === 'gpt-oss-120b'
+          ? isRoot ? 700 : 540
+          : isRoot ? 340 : 160,
+        timeoutMs: isRoot ? 3500 : 1800,
+      });
+    }
+
     if (groqKey) {
       const primaryGroq = process.env.GROQ_MODEL?.trim() || GROQ_MODEL_CHAIN[0];
       attempts.push({
@@ -558,6 +653,19 @@ export async function handleExpandRequest(
         maxOutputTokens: isRoot ? 300 : 160,
         timeoutMs: isRoot ? 3800 : 2400,
       });
+    }
+
+    if (cerebrasKey) {
+      const secondaryCerebras = CEREBRAS_MODEL_CHAIN[1];
+      if (!attempts.some((a) => a.provider === 'cerebras' && a.model === secondaryCerebras)) {
+        attempts.push({
+          provider: 'cerebras',
+          model: secondaryCerebras,
+          apiKey: cerebrasKey,
+          maxOutputTokens: isRoot ? 340 : 160,
+          timeoutMs: isRoot ? 3500 : 2000,
+        });
+      }
     }
 
     if (groqKey) {
@@ -589,18 +697,26 @@ export async function handleExpandRequest(
 
   const prompt = buildPrompt(req);
   let lastError = 'Language model unavailable';
+  let cerebrasBlocked = false;
   let groqBlocked = false;
 
   for (const step of attempts) {
+    if (step.provider === 'cerebras' && cerebrasBlocked) continue;
     if (step.provider === 'groq' && groqBlocked) continue;
     const callStarted = Date.now();
     const result =
-      step.provider === 'groq'
-        ? await callGroqModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs)
-        : await callGeminiModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs);
+      step.provider === 'cerebras'
+        ? await callCerebrasModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs)
+        : step.provider === 'groq'
+          ? await callGroqModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs)
+          : await callGeminiModel(step.model, step.apiKey, prompt, step.maxOutputTokens, step.timeoutMs);
 
     if (!result.ok) {
       lastError = result.error;
+      if (step.provider === 'cerebras' && result.error.includes('HTTP 402')) {
+        cerebrasBlocked = true;
+        continue;
+      }
       if (step.provider === 'groq' && result.error.includes('blocked_api_access')) {
         groqBlocked = true;
         continue;
@@ -671,15 +787,24 @@ export default async function handler(
     return;
   }
 
+  const serverCerebras = process.env.CEREBRAS_API_KEY?.trim();
   const serverGroq = process.env.GROQ_API_KEY?.trim();
   const serverGemini = process.env.GEMINI_API_KEY?.trim();
 
   if (req.method === 'GET') {
-    const hasServerKey = Boolean(serverGroq || serverGemini);
-    const provider: ExpandSource = serverGroq ? 'groq' : serverGemini ? 'gemini' : 'fallback';
-    const model = serverGroq
-      ? process.env.GROQ_MODEL?.trim() || GROQ_MODEL_CHAIN[0]
-      : process.env.GEMINI_MODEL?.trim() || GEMINI_MODEL_CHAIN[0];
+    const hasServerKey = Boolean(serverCerebras || serverGroq || serverGemini);
+    const provider: ExpandSource = serverCerebras
+      ? 'cerebras'
+      : serverGroq
+        ? 'groq'
+        : serverGemini
+          ? 'gemini'
+          : 'fallback';
+    const model = serverCerebras
+      ? process.env.CEREBRAS_MODEL?.trim() || CEREBRAS_MODEL_CHAIN[0]
+      : serverGroq
+        ? process.env.GROQ_MODEL?.trim() || GROQ_MODEL_CHAIN[0]
+        : process.env.GEMINI_MODEL?.trim() || GEMINI_MODEL_CHAIN[0];
     res.statusCode = 200;
     res.end(JSON.stringify({ ok: true, hasServerKey, provider, model }));
     return;
@@ -693,7 +818,11 @@ export default async function handler(
 
   const rawHeader = req.headers['x-api-key'] ?? req.headers['x-gemini-key'];
   const clientKey = typeof rawHeader === 'string' ? rawHeader : undefined;
-  const creds = resolveClientCredentials(clientKey, serverGroq, serverGemini);
+  const creds = resolveClientCredentials(clientKey, {
+    cerebrasKey: serverCerebras,
+    groqKey: serverGroq,
+    geminiKey: serverGemini,
+  });
 
   const body = await readJsonBody(req);
   const result = await handleExpandRequest(body, creds);

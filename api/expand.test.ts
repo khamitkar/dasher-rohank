@@ -106,18 +106,23 @@ describe('api/expand handler', () => {
     expect(phrases[1]?.text).toBe('Do you prefer sushi?');
   });
 
-  it('routes gsk_ keys to Groq, other client keys to Gemini, and defaults to server Groq + Gemini fallback', () => {
-    expect(resolveClientCredentials('gsk_user123', 'gsk_srv', 'AIza_srv')).toEqual({
-      groqKey: 'gsk_user123',
-    });
-    expect(resolveClientCredentials('AIza_user456', 'gsk_srv', 'AIza_srv')).toEqual({
-      geminiKey: 'AIza_user456',
-    });
-    expect(resolveClientCredentials(undefined, 'gsk_srv', 'AIza_srv')).toEqual({
+  it('routes csk- keys to Cerebras, gsk_ keys to Groq, other client keys to Gemini, and defaults to server keys', () => {
+    const serverKeys = {
+      cerebrasKey: 'csk-srv',
       groqKey: 'gsk_srv',
       geminiKey: 'AIza_srv',
+    };
+    expect(resolveClientCredentials('csk-user789', serverKeys)).toEqual({
+      cerebrasKey: 'csk-user789',
     });
-    expect(resolveClientCredentials('  ', undefined, 'AIza_srv')).toEqual({
+    expect(resolveClientCredentials('gsk_user123', serverKeys)).toEqual({
+      groqKey: 'gsk_user123',
+    });
+    expect(resolveClientCredentials('AIza_user456', serverKeys)).toEqual({
+      geminiKey: 'AIza_user456',
+    });
+    expect(resolveClientCredentials(undefined, serverKeys)).toEqual(serverKeys);
+    expect(resolveClientCredentials('  ', { geminiKey: 'AIza_srv' })).toEqual({
       geminiKey: 'AIza_srv',
     });
   });
@@ -212,6 +217,102 @@ describe('api/expand handler', () => {
       if (res.mode === 'continue') {
         expect(res.phrases).toHaveLength(3);
         expect(res.phrases[0]?.text).toBe('thinking behind the door.');
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('calls Cerebras qwen-3.8-27b first with reasoning_effort none and no disable_reasoning param', async () => {
+    const originalFetch = globalThis.fetch;
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> = {};
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      capturedUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (typeof init?.body === 'string') {
+        capturedBody = JSON.parse(init.body) as Record<string, unknown>;
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  'agree|0.40|sounds good to me.',
+                  'ask|0.25|what time works?',
+                ].join('\n'),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await handleExpandRequest(
+        { mode: 'continue', context: 'Coffee later?', typed: 'Yes' },
+        { cerebrasKey: 'csk-test', groqKey: 'gsk_test', geminiKey: 'AIza_test' },
+      );
+
+      expect(capturedUrl).toBe('https://api.cerebras.ai/v1/chat/completions');
+      expect(capturedBody.model).toBe('qwen-3.8-27b');
+      expect(capturedBody.reasoning_effort).toBe('none');
+      expect(capturedBody.max_completion_tokens).toBe(160);
+      expect('disable_reasoning' in capturedBody).toBe(false);
+      expect('include_reasoning' in capturedBody).toBe(false);
+      expect(res.source).toBe('cerebras');
+      expect(res.model).toBe('qwen-3.8-27b');
+      if (res.mode === 'continue') {
+        expect(res.phrases).toHaveLength(2);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('skips remaining Cerebras models and falls back to Groq on HTTP 402', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url.includes('api.cerebras.ai')) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Insufficient credits' } }),
+          { status: 402, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: 'agree|0.42|down for that later.',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await handleExpandRequest(
+        { mode: 'continue', context: 'Coffee later?', typed: 'Yeah' },
+        { cerebrasKey: 'csk-test', groqKey: 'gsk_test', geminiKey: 'AIza_test' },
+      );
+
+      const cerebrasCalls = calls.filter((u) => u.includes('api.cerebras.ai'));
+      const groqCalls = calls.filter((u) => u.includes('api.groq.com'));
+      expect(cerebrasCalls).toHaveLength(1);
+      expect(groqCalls).toHaveLength(1);
+      expect(res.source).toBe('groq');
+      if (res.mode === 'continue') {
+        expect(res.phrases[0]?.text).toBe('down for that later.');
       }
     } finally {
       globalThis.fetch = originalFetch;

@@ -24,6 +24,10 @@ const MAX_CACHE_ENTRIES = 120;
 const STORAGE_KEY = 'dasher_api_key';
 const LEGACY_STORAGE_KEY = 'dasher_gemini_key';
 
+function isLiveSource(source: ExpandSource): boolean {
+  return source === 'cerebras' || source === 'groq' || source === 'gemini';
+}
+
 export class ThoughtExpander {
   private readonly rootCache = new Map<string, readonly RawIntentSpec[]>();
   private readonly continueCache = new Map<string, readonly RawPhraseSpec[]>();
@@ -97,14 +101,16 @@ export class ThoughtExpander {
       };
       const hasServerKey = Boolean(data.hasServerKey);
       const nextSource: ExpandSource = this.clientApiKey
-        ? this.clientApiKey.startsWith('gsk_')
-          ? 'groq'
-          : 'gemini'
-        : data.provider ?? (hasServerKey ? 'groq' : 'fallback');
+        ? this.clientApiKey.startsWith('csk-')
+          ? 'cerebras'
+          : this.clientApiKey.startsWith('gsk_')
+            ? 'groq'
+            : 'gemini'
+        : data.provider ?? (hasServerKey ? 'cerebras' : 'fallback');
       this.emit({
         hasServerKey,
         ...(hasServerKey || this.clientApiKey
-          ? { source: nextSource, model: data.model ?? 'qwen/qwen3.8-27b' }
+          ? { source: nextSource, model: data.model ?? 'qwen-3.8-27b' }
           : {}),
       });
     } catch {
@@ -134,7 +140,7 @@ export class ThoughtExpander {
         return (await res.json()) as ExpandResponse;
       })
       .then((data) => {
-        const isLive = data.source === 'groq' || data.source === 'gemini';
+        const isLive = isLiveSource(data.source);
         const clampedSample = Math.min(data.latencyMs, Math.round(this.status.emaLatencyMs * 1.75));
         const nextEma =
           isLive && req.mode === 'continue' && data.latencyMs > 30
@@ -191,7 +197,7 @@ export class ThoughtExpander {
 
     const res = await this.postExpand({ mode: 'root', context, typed: '' });
     if (res.mode === 'root' && res.intents.length > 0) {
-      if (res.source === 'groq' || res.source === 'gemini') {
+      if (isLiveSource(res.source)) {
         if (this.rootCache.size >= MAX_CACHE_ENTRIES) {
           const oldest = this.rootCache.keys().next().value;
           if (oldest !== undefined) this.rootCache.delete(oldest);
@@ -228,7 +234,7 @@ export class ThoughtExpander {
       ? res.phrases
       : buildFallbackContinuations(typed, fallbackTone);
 
-    if ((res.source === 'groq' || res.source === 'gemini') && hasLivePhrases) {
+    if (isLiveSource(res.source) && hasLivePhrases) {
       if (this.continueCache.size >= MAX_CACHE_ENTRIES) {
         const oldest = this.continueCache.keys().next().value;
         if (oldest !== undefined) this.continueCache.delete(oldest);

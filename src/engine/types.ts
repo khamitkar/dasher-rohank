@@ -102,7 +102,7 @@ export interface ExpandRequest {
   readonly partialWord?: string;
 }
 
-export type ExpandSource = 'groq' | 'gemini' | 'fallback';
+export type ExpandSource = 'cerebras' | 'groq' | 'gemini' | 'fallback';
 
 export type ExpandResponse =
   | {
